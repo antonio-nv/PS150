@@ -29,6 +29,23 @@ but it also uses the following third-party libraries, which come with their own 
 - **License:** MIT
 - **Source:** https://github.com/dotnet/iot
 
+## Nuked OPL3
+
+- **License:** GNU Lesser General Public License 2.1 or later (LGPL-2.1-or-later)
+- **Copyright:** (C) 2013-2020 Nuke.YKT
+- **Source:** https://github.com/nukeykt/Nuked-OPL3
+- **.NET port:** Anthony Konzel (github: saxxonpike), https://github.com/saxxonpike
+- **Included as:** source files under `PS150.Core/07_Sampler/NukedOpl/` (OPL3/YMF262 chip emulator
+  used to play GENMIDI/OPL instrument banks, see `OplMidiSynth.cs`).
+- **Note:** Unlike LibVLCSharp above, this library is included directly as source code
+  (compiled into PS150.Core), not referenced as a separate linkable .dll. The original
+  copyright and license notice is kept at the top of every file in that folder, and the
+  full text of the LGPL 2.1 license is linked here for convenience:
+  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+  Anyone who wants to inspect, modify or replace this component can do so directly in
+  the `NukedOpl` folder, which already satisfies the LGPL's "ability to modify" requirement
+  for a statically-included library.
+
 ---
 
 *If additional third-party libraries are added to the project, please list them here
