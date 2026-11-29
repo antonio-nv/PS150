@@ -23,7 +23,7 @@ rozšíření (elektronické varhany na Raspberry Pi).
 ## Ovládání programů:
 - přehrávač písniček, sampler, syntezátor - textová konzola VGA, možnost rotace o 90stupňů kvůli lepšímu zobrazení na širokoúhlých displejích, možnost textového přístupu přes ssh
 - přehrávač filmů - pouze fullscreen bez možnosti minimalizace
-procházení v souborech v adresáři bez playlistu  
+- procházení v souborech v adresáři bez playlistu  
 
 ## Stav projektu
 
