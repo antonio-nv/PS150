@@ -16,6 +16,14 @@
         Organ,
         Piano,
         Cembalo,
+        // krok107: elektrické piano (Rhodes/Wurlitzer-like). NENÍ struna -
+        // je to kovový "tine"/jazýček (tuhý nosník), proto nejede na
+        // KarplusStrongString jako Piano/Cembalo, ale na vlastní modální
+        // model (viz 13_ElectricPianoVoice.cs), postavený po vzoru
+        // BellVoice - stejná rodina fyziky (vlastní kmity tuhého tělesa,
+        // ne napjatá struna) jako zvon, jen s jinými poměry partiálů a
+        // nelinearitou snímače (viz PickupBarkAmount níž).
+        ElectricPiano,
         Bell,
         AdditiveString, // Provizorní aditivní (alikvotová) struna - viz AdditiveStringVoice.cs
         Drums,          // Bicí GM (35-81) - viz DrumVoice.cs a DrumParameter níž
@@ -100,7 +108,11 @@
         //
         // PianoVoice a CembaloVoice nečtou ani jedno z těchhle polí - mají
         // svou barvu zadrátovanou přímo ve fyzikálním modelu strun
-        // (Karplus-Strong).
+        // (Karplus-Strong). krok107: ElectricPianoVoice naopak tahle pole
+        // ČTE, stejně jako BellVoice - elektrické piano je fyzikálně tuhý
+        // nosník (tine/jazýček), ne struna, takže sedí do stejné modální
+        // rodiny jako zvon (viz 13_ElectricPianoVoice.cs pro výchozí poměry,
+        // když preset vlastní tabulku nenastaví).
         public double[] PartialRatios { get; set; } = null;
         public double[] PartialAmplitudes { get; set; } = null;
         public double[] PartialDecayRates { get; set; } = null;
@@ -182,6 +194,26 @@
         // (textura úderu/drnknutí). Základní tón vždy nese ten deterministický
         // tvar, ne šum - tohle je jen na "dech"/špínu zvuku navrch.
         public double ExcitationNoiseAmount { get; set; } = 0.15;
+
+        // krok107: 0.0-0.95: síla disperzní (tuhostní) all-pass kaskády ve
+        // struně (viz KarplusStrongString.Excite, bod 7) - skutečná klavírní
+        // struna je slyšitelně tuhá, což roztahuje vyšší harmonické nad
+        // jejich ideální celočíselné násobky. Výchozí hodnota je míněná pro
+        // PianoVoice; CembaloVoice toto pole záměrně IGNORUJE (čembalové
+        // struny jsou tak tenké a málo napjaté, že tuhost prakticky
+        // nepotřebuje řešit) a používá vlastní malou pevnou konstantu - viz
+        // CembaloVoice.cs.
+        public double StringStiffness { get; set; } = 0.35;
+
+        // --- Parametr pro Instrument == ElectricPiano (viz
+        // 13_ElectricPianoVoice.cs). Ostatní nástroje ho ignorují. ---
+
+        // krok107: 0.0-1.0: síla nelinearity snímače ("bark") - u Rhodese
+        // napětí indukované do pickupu závisí nelineárně na vzdálenosti
+        // kmitajícího hrotu (tine) od pólu snímače, což při silném úhozu dá
+        // charakteristický, rychle odeznívající "bark" o oktávu výš. 0 =
+        // vypnuto (čistý modální tón bez snímačové nelinearity).
+        public double PickupBarkAmount { get; set; } = 0.35;
     }
 
     public enum ModulationType

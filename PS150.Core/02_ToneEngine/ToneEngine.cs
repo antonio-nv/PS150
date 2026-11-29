@@ -212,7 +212,10 @@ namespace PS150.Core.ToneEngine
                 _200_Piano_Petrof.Preset,
                 _201_Piano_Eletricke.Preset,
                 _202_Piano_LimonadovyJoe.Preset,
-                _300_Cembalo_RandallHopkirk.Preset,
+                // krok108: přečíslováno z 300 na 203 a přestěhováno z
+                // (zrušeného) _300_Cembalo.cs do _200_Keyboards.cs - viz
+                // komentář tam a v RegisterNumbers.cs.
+                _203_Cembalo_RandallHopkirk.Preset,
                 _500_Piano_Additivni.Preset,
                 _501_Cembalo_Additivni.Preset,
                 _400_Zvon_Zikmund.Preset,
@@ -692,9 +695,18 @@ namespace PS150.Core.ToneEngine
                         return new SampleVoice(zones, sampleRate);
                     }
                 case InstrumentType.Piano:
-                    return new PianoVoice(preset, sampleRate);
+                    // krok107: PianoVoice teď navíc chce velocity (tvaruje
+                    // buzení struny - viz KarplusStrongString.Excite).
+                    return new PianoVoice(preset, velocity, sampleRate);
                 case InstrumentType.Cembalo:
-                    return new CembaloVoice(preset, sampleRate);
+                    // krok107: stejně tak CembaloVoice (vliv je tam ale
+                    // záměrně mnohem slabší, viz CembaloVoice.cs).
+                    return new CembaloVoice(preset, velocity, sampleRate);
+                case InstrumentType.ElectricPiano:
+                    // krok107: nový modální hlas (tine/reed, ne struna) - viz
+                    // 13_ElectricPianoVoice.cs. Velocity ovlivňuje sílu
+                    // "bark" nelinearity snímače, ne hlasitost.
+                    return new ElectricPianoVoice(preset, velocity, sampleRate);
                 case InstrumentType.Bell:
                     return new BellVoice(preset, sampleRate);
                 case InstrumentType.AdditiveString:

@@ -18,6 +18,12 @@ namespace PS150.Core.Generators
     ///  - krátký šumový transient úderu plstěného kladívka,
     ///  - a malá rezonance ozvučné desky (dva paralelní rezonátory), která
     ///    tělu tónu dodává teplo/barvu, kterou samotná struna nemá.
+    ///
+    /// krok107: struna teď navíc nese disperzní (tuhostní) all-pass kaskádu
+    /// (StringStiffness, viz KarplusStrongString.cs) a buzení je mírně tvarované
+    /// podle dynamiky úhozu (velocity) - čím tvrději se udeří, tím užší a
+    /// jasnější je budicí impuls, viz dokument k projektu "Dodatek 3"
+    /// (commuted piano synthesis, Van Duyne &amp; Smith, CCRMA).
     /// </summary>
     public class PianoVoice : SynthVoice
     {
@@ -31,6 +37,8 @@ namespace PS150.Core.Generators
         private readonly double _detuneCents;
         private readonly double _pickPosition;
         private readonly double _excitationNoiseAmount;
+        private readonly double _stringStiffness; // krok107
+        private readonly double _strikeVelocity01; // krok107 - 0..1, NEOVLIVŇUJE hlasitost (tu řeší SynthVoice.Velocity)
 
         // Transient úderu plstěného kladívka - krátký šumový "drc" navrch,
         // nezávislý na rezonanci struny samotné (beze změny oproti dřívějšku).
@@ -62,6 +70,8 @@ namespace PS150.Core.Generators
             _detuneCents = 4.0;
             _pickPosition = 0.15;          // Blíž středu = měkčí úder plstěného kladívka
             _excitationNoiseAmount = 0.20; // Kladívko má víc "texturního" šumu než ostré brnknutí
+            _stringStiffness = 0.35;       // krok107 - výchozí mírná disperze i bez presetu
+            _strikeVelocity01 = 1.0;       // krok107 - bez presetu/velocity hraje "natvrdo"
 
             ConfigureEnvelope();
 
@@ -71,8 +81,13 @@ namespace PS150.Core.Generators
             _bodyResonanceHigh.SetParams(420.0, 2.0, sampleRate);
         }
 
-        public PianoVoice(VoicePreset preset, double sampleRate) : this(sampleRate)
+        // krok107: přibyl parametr velocity (0..1, z MIDI úhozu) - mění tvar
+        // budicího impulzu (viz KarplusStrongString.Excite), NE hlasitost
+        // (tu nastavuje ToneEngine samostatně přes SynthVoice.Velocity).
+        public PianoVoice(VoicePreset preset, double velocity, double sampleRate) : this(sampleRate)
         {
+            _strikeVelocity01 = Math.Clamp(velocity, 0.0, 1.0);
+
             if (preset != null)
             {
                 _stringBrightness = Math.Clamp(preset.StringBrightness, 0.0, 0.98);
@@ -80,6 +95,7 @@ namespace PS150.Core.Generators
                 _detuneCents = preset.ModDepth;
                 _pickPosition = Math.Clamp(preset.PickPosition, 0.02, 0.5);
                 _excitationNoiseAmount = Math.Clamp(preset.ExcitationNoiseAmount, 0.0, 1.0);
+                _stringStiffness = Math.Clamp(preset.StringStiffness, 0.0, 0.95);
 
                 double hammerFreq = preset.ChiffFilterFreqHz > 0 ? preset.ChiffFilterFreqHz : 450.0;
                 double hammerQ = preset.ChiffFilterQ > 0 ? preset.ChiffFilterQ : 1.2;
@@ -122,8 +138,8 @@ namespace PS150.Core.Generators
                 // klaviaturou stejná, jak má.
                 double freqB = frequency * Math.Pow(2.0, _detuneCents / 1200.0);
 
-                _stringA.Excite(freqA, _stringBrightness, _stringDecaySeconds, _exciteNoise, (int)SampleRate, _pickPosition, _excitationNoiseAmount);
-                _stringB.Excite(freqB, _stringBrightness, _stringDecaySeconds, _exciteNoise, (int)SampleRate, _pickPosition, _excitationNoiseAmount);
+                _stringA.Excite(freqA, _stringBrightness, _stringDecaySeconds, _exciteNoise, (int)SampleRate, _pickPosition, _excitationNoiseAmount, _stringStiffness, _strikeVelocity01);
+                _stringB.Excite(freqB, _stringBrightness, _stringDecaySeconds, _exciteNoise, (int)SampleRate, _pickPosition, _excitationNoiseAmount, _stringStiffness, _strikeVelocity01);
 
                 _stringExcited = true;
             }

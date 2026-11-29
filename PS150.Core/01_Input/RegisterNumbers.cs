@@ -8,10 +8,13 @@
 //
 // Syntetické hlasy (Piano, Cembalo, Zvon...) NEJSOU duplikované tady jako
 // samostatné konstanty - jejich skutečné číslo žije přímo ve VoicePreset.Number
-// každého presetu (_200_Piano_Petrof.cs, _300_Cembalo_RandallHopkirk.cs,
+// každého presetu (_200_Keyboards.cs - klavír 200-202 i čembalo 203,
 // _400_Bell_Zikmund.cs...). Držet dvě nezávislá místa se stejným číslem je
 // zbytečné riziko rozjetí (přesně to, co se stalo s dřívější verzí tohohle
-// souboru - Cembalo/Zvon tu měly zastaralá čísla 201/202 místo skutečných 300/400).
+// souboru - Cembalo/Zvon tu měly zastaralá čísla 201/202 místo skutečných
+// 300/400). krok108: pozor, i to skutečné číslo cembala se mezitím změnilo -
+// bývalo 300 (samostatný soubor _300_Cembalo.cs), teď je 203 (přestěhováno
+// do _200_Keyboards.cs, ať je pohromadě s klavírem) - viz ToneEngine.BuildRegistry.
 //
 // Zvláštní případ: rejstřík č. 85 je i přes číselné zařazení do "varhanního"
 // rozsahu zvukově zvonkohra (Aeolus 8', ne varhanní píšťaly) — jeho VoicePreset
