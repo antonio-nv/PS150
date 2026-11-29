@@ -20,6 +20,11 @@ rozšíření (elektronické varhany na Raspberry Pi).
 - **PS150.Raspi** – plánovaný hardwarový syntezátor (Raspberry Pi, HiFiBerry DAC8x, MIDI in/out, GPIO ovládání kláves).
 - **PS150.Asrock** – plánovaný hardwarový syntezátor (PC).
 
+## Ovládání programů:
+- přehrávač písniček, sampler, syntezátor - textová konzola VGA, možnost rotace o 90stupňů kvůli lepšímu zobrazení na širokoúhlých displejích, možnost textového přístupu přes ssh
+- přehrávač filmů - pouze fullscreen bez možnosti minimalizace
+procházení v souborech v adresáři bez playlistu  
+
 ## Stav projektu
 
 ⚠️ Projekt je ve **rané fázi vývoje**. Struktura i API se mohou často měnit, řada částí
