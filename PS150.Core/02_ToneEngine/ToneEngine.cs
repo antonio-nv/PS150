@@ -703,7 +703,18 @@ namespace PS150.Core.ToneEngine
                 case InstrumentType.Organ:
                     return 1.0;
                 case InstrumentType.Sample:
-                    return 1.0;   // krok17: dynamiku řeší vrstvy rychlosti ve vzorcích
+                    // krok115: krok17 předpokládal, že dynamiku zařídí jen VÝBĚR
+                    // vrstvy/zóny podle velocity (Sf2Bank.Match) - stejný předpoklad
+                    // se ukázal mylný už u přehrávání SOUBORU .mid a byl opraven v
+                    // kroku27 (viz Sf2MidiSynth.Read - gain tam dnes škáluje i
+                    // kvadrátem velocity, ne jen výběrem zóny). Tahle metoda (živé
+                    // hraní přes ToneEngine) tu opravu nikdy nedostala - proto banky
+                    // 003-007 (InstrumentType.Sample) z klávesnice dynamiku vůbec
+                    // neukazovaly, na rozdíl od bank 002/008 (InstrumentType.External,
+                    // tahle metoda se jich netýká - mají dynamiku přímo z Windows/OPL3)
+                    // a banky 001 (InstrumentType.Organ, kde žádná dynamika správně
+                    // není). Stejná kvadratická GM křivka jako v Sf2MidiSynth.Read.
+                    return velocity * velocity;
                 default:
                     return 0.25 + 0.75 * velocity;
             }

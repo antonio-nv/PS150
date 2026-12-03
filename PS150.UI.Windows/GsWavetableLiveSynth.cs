@@ -1,8 +1,7 @@
-﻿using System;
+﻿﻿using System;
 using System.Diagnostics;
 using Melanchall.DryWetMidi.Common;
 using Melanchall.DryWetMidi.Core;
-using Melanchall.DryWetMidi.Multimedia;   // OutputDevice
 
 namespace PS150.UI.Windows
 {
@@ -21,27 +20,63 @@ namespace PS150.UI.Windows
     /// prvním zapnutí rejstříku / hned při jeho vypnutí) - jinak by držela
     /// GsWavetableHandle napořád už od startu appky a banka 2 by se pak nikdy
     /// nedala použít pro přehrávání souboru (viz GsWavetableHandle - jen jeden
-    /// vlastník najednou).
+    /// vlastník najednou, dnes už řešeno tichým předáním, ne odmítnutím).
+    ///
+    /// krok114oprava3: tahle třída už NEDRŽÍ vlastní odkaz na OutputDevice -
+    /// SendEvent/program change/hlasitost jdou výhradně přes
+    /// GsWavetableHandle.Send (zamčené, ověří si aktuální vlastnictví samo).
+    /// Důvod: dřívější přímé volání _device.SendEvent mimo zámek umožňovalo,
+    /// aby tahle třída a zároveň GsWavetableFileSynth (přehrávač souboru,
+    /// jiné vlákno) zapisovaly na TOTOŽNÝ nativní handle současně - to je
+    /// skutečná příčina tvrdého pádu appky beze stopy v logu (nativní pád v
+    /// DryWetMidi/winmm.dll, mimo dosah spravované "pastičky" na výjimky).
+    /// IsActive teď sleduje vlastní bool místo "_device != null", chování
+    /// navenek je stejné.
     /// </summary>
     public sealed class GsWavetableLiveSynth
     {
         private const int PercussionChannel = 9;
+        private const int VolumeControlNumber = 7;   // GM/MIDI Control Change č. 7 = Channel Volume
 
         // Vlastní (privátní) owner token pro GsWavetableHandle - nezávislý na
         // GmPianoMidiPlayer (ten pro soubor používá sám sebe jako ownera), ať
         // "živě" a "soubor" jsou pro hlídač dva jasně odlišní vlastníci.
         private readonly object _owner = new object();
 
-        private OutputDevice? _device;
+        private bool _isActive;
         private int _currentGmProgram = -1;   // -1 = ještě neposláno
 
-        /// <summary>True, pokud je zařízení právě aktivně otevřené (rejstřík zapnutý).</summary>
-        public bool IsActive => _device != null;
+        /// <summary>True, pokud je zařízení právě aktivně otevřené (rejstřík zapnutý) - viz Evict/Deactivate.</summary>
+        public bool IsActive => _isActive;
 
+        /// <summary>
+        /// krok114oprava: po ÚSPĚŠNÉM (znovu)získání handle MUSÍME explicitně
+        /// poslat hlasitost (CC7) na melodických kanálech - "Microsoft GS
+        /// Wavetable Synth" je trvalý softwarový syntezátor v rámci Windows,
+        /// NE nová zvuková karta, a stav kanálů (hlasitost, pedál...) si mezi
+        /// jednotlivými otevřeními/zavřeními OutputDevice PAMATUJE. Bez tohohle
+        /// by živé hraní mohlo zůstat NĚMÉ, kdyby kanál zůstal ztlumený z
+        /// předchozího přehrávání souboru.
+        /// </summary>
         private bool TryActivate(out string? error)
         {
-            if (_device != null) { error = null; return true; }
-            return GsWavetableHandle.TryAcquire(_owner, out _device, out error);
+            if (_isActive) { error = null; return true; }
+
+            if (!GsWavetableHandle.TryAcquire(_owner, Evict, out error))
+                return false;
+
+            _isActive = true;
+
+            for (int channel = 0; channel <= 15; channel++)
+            {
+                if (channel == PercussionChannel) continue;
+                GsWavetableHandle.Send(_owner, new ControlChangeEvent((SevenBitNumber)VolumeControlNumber, (SevenBitNumber)100)
+                {
+                    Channel = (FourBitNumber)channel
+                });
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -70,7 +105,7 @@ namespace PS150.UI.Windows
             for (int channel = 0; channel <= 15; channel++)
             {
                 if (channel == PercussionChannel) continue;
-                _device!.SendEvent(new ProgramChangeEvent((SevenBitNumber)gmProgram)
+                GsWavetableHandle.Send(_owner, new ProgramChangeEvent((SevenBitNumber)gmProgram)
                 {
                     Channel = (FourBitNumber)channel
                 });
@@ -80,19 +115,23 @@ namespace PS150.UI.Windows
         /// <summary>
         /// Noty ze živé klávesnice (viz App.xaml.cs OnInputEvent, stejný vzor
         /// jako u _liveOpl.SendEvent) - posílá se, jen dokud je rejstřík
-        /// zapnutý (_device != null); jinak se tiše ignoruje.
+        /// zapnutý (_isActive); jinak se tiše ignoruje. I při _isActive navíc
+        /// Send() sama ověří, že jsme pořád aktuální vlastník handle.
         /// </summary>
-        public void SendEvent(MidiEvent midiEvent) => _device?.SendEvent(midiEvent);
+        public void SendEvent(MidiEvent midiEvent)
+        {
+            if (!_isActive) return;
+            GsWavetableHandle.Send(_owner, midiEvent);
+        }
 
         /// <summary>krok66: tvrdý stop (viz AudioEngine.RegisterHardStop/KillRegister) - umlčí okamžitě, bez dozvuku.</summary>
         public void StopAllNotesHard()
         {
-            var device = _device;
-            if (device == null) return;
+            if (!_isActive) return;
 
             for (int channel = 0; channel <= 15; channel++)
             {
-                device.SendEvent(new ControlChangeEvent((SevenBitNumber)120, (SevenBitNumber)0)   // All Sound Off
+                GsWavetableHandle.Send(_owner, new ControlChangeEvent((SevenBitNumber)120, (SevenBitNumber)0)   // All Sound Off
                 {
                     Channel = (FourBitNumber)channel
                 });
@@ -102,11 +141,33 @@ namespace PS150.UI.Windows
         /// <summary>Vypne rejstřík a HNED vrátí sdílený handle (viz GsWavetableHandle) - banka 2 je pak volná pro soubor.</summary>
         private void Deactivate()
         {
-            if (_device == null) return;
+            if (!_isActive) return;
 
             StopAllNotesHard();
             GsWavetableHandle.Release(_owner);
-            _device = null;
+            _isActive = false;
+            _currentGmProgram = -1;
+        }
+
+        /// <summary>
+        /// krok114oprava2: handle nám "zdvořile" přebral jiný vlastník (soubor,
+        /// GsWavetableFileSynth) - viz GsWavetableHandle.TryAcquire. Na rozdíl
+        /// od Deactivate() NEVOLÁME GsWavetableHandle.Release - ten handle teď
+        /// už patří tomu druhému, "vracet" ho zpátky by bylo jednak zbytečné,
+        /// jednak by mu ho to omylem sebralo. Jen potichu ztišíme, co jsme
+        /// drželi (StopAllNotesHard ještě PŘED _isActive = false, protože Send
+        /// si vlastnictví ověřuje podle GsWavetableHandle, ne podle _isActive -
+        /// v okamžiku volání Evict jsme tam ještě pořád my), a zapomeneme na
+        /// zařízení - další SendEvent/SetUniversalProgram se chová, jako by
+        /// rejstřík právě teď zhasnul (zelená ve formuláři přitom zůstane
+        /// svítit, dokud ho uživatel sám nepřepne - drobná kosmetická
+        /// nepřesnost, kterou tenhle "zdvořilý" model vědomě přijímá výměnou
+        /// za žádné děsivé hlášky a žádné tvrdé odmítnutí).
+        /// </summary>
+        private void Evict()
+        {
+            StopAllNotesHard();
+            _isActive = false;
             _currentGmProgram = -1;
         }
     }
