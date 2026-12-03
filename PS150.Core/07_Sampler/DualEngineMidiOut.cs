@@ -32,10 +32,29 @@ namespace PS150.Core.Sampler
         private readonly IMidiOut _tonal;
         private readonly IMidiOut _drums;
 
+        /// <summary>
+        /// krok114: true, pokud TÓNOVÝ subengine sleduje Program Change sám
+        /// (implementuje ISupportsMelodicRegister - dnes Sf2MidiSynth/OplMidiSynth)
+        /// a tedy ví sám, kdy ho má ignorovat kvůli vynucenému rejstříku. False u
+        /// "hloupého průchodu" bez vlastní logiky (GsWavetableFileSynth, banka 2) -
+        /// pak musí Program Change ze souboru potlačit VENKU GmPianoMidiPlayer
+        /// (viz EventPlayed, "case ProgramChangeEvent pc"). DŮLEŽITÉ: tahle
+        /// třída (DualEngineMidiOut) VŽDY strukturálně implementuje
+        /// ISupportsMelodicRegister bez ohledu na _tonal - proto se GmPianoMidiPlayer
+        /// nesmí ptát "_outputDevice is ISupportsMelodicRegister" (vyšlo by to
+        /// vždycky true), ale právě na tuhle vlastnost.
+        /// </summary>
+        public bool TonalSelfTracksMelodicRegister { get; }
+
+        /// <summary>krok114: totéž jako TonalSelfTracksMelodicRegister výš, ale pro BICÍ subengine (ISupportsDrumRegister).</summary>
+        public bool DrumSelfTracksDrumRegister { get; }
+
         public DualEngineMidiOut(IMidiOut tonal, IMidiOut drums)
         {
             _tonal = tonal;
             _drums = drums;
+            TonalSelfTracksMelodicRegister = tonal is ISupportsMelodicRegister;
+            DrumSelfTracksDrumRegister = drums is ISupportsDrumRegister;
         }
 
         /// <summary>Když obě banky jedou stejný engine, ukáže se jen jednou; jinak "tón: X / bicí: Y".</summary>

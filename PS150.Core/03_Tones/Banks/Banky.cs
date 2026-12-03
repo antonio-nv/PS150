@@ -38,10 +38,25 @@
         public static readonly BankInfo Info = new BankInfo(Number, "Synth", BankKind.Synthetic, "Melzer 1-200 podle hracího stolu (fotky IMG_1744-1747), dále 200-202 klavíry, 300 cembalo, 400 zvon Zikmund, 500/501 aditivní, 600 smyčce. Bicí viz banka 9.");
     }
 
-    // krok102: Banka 2 - General MIDI (Microsoft GS Wavetable) byla ZRUŠENA na
-    // výslovné přání uživatele - celá cesta na Windows syntezátor (GsWavetableOut/
-    // SharedGmOutput, .mid přehrávač i živé hraní) byla smazaná, viz komentář
-    // u PlayAsync v GmPianoMidiPlayer.cs. Číslo 2 zůstává prázdné (nepoužité).
+    /// <summary>
+    /// krok114: Banka 2 - General MIDI přes Windows "Microsoft GS Wavetable
+    /// Synth" - VRÁCENA ZPÁTKY na výslovné přání uživatele, vedle Sf2 banky
+    /// MuseScore_General (_003), ne místo ní - obě zůstávají, jen jako dvě
+    /// nezávislé volby (Mel:/Bic: pro soubor, Banka pro živé hraní).
+    ///
+    /// Zůstává v platnosti důvod, proč byla kdysi (krok102) odstraněná: je to
+    /// externí zařízení Windows, ne vlastní engine - jen JEDEN handle smí být
+    /// otevřený najednou (viz GsWavetableHandle), a nejde ho měřit/EQ'ovat
+    /// (žádný ISampleProvider, zvuk jde mimo mixpult rovnou do Windows audia).
+    /// Když je banka 2 právě aktivní naživo, nejde zároveň přehrát soubor .mid
+    /// taky s bankou 2 (a naopak) - GsWavetableHandle to hlídá a hlásí
+    /// srozumitelnou chybou, místo aby to spadlo.
+    /// </summary>
+    public static class _002_GeneralMIDI
+    {
+        public const int Number = 2;
+        public static readonly BankInfo Info = new BankInfo(Number, "WinGM", BankKind.SoundFont, "General MIDI přes Windows \"Microsoft GS Wavetable Synth\" - mimo mixpult (bez EQ/měření), jen jeden handle najednou (živě NEBO v souboru, nikdy obojí).");
+    }
 
     /// <summary>Banka 3 - MuseScore_General (SF2). Bank/program podle B000-B128 z dokumentace banky; přehrávač SF2 bude až v dalším kroku.</summary>
     public static class _003_MuseScore_General
@@ -109,6 +124,7 @@
         public static readonly BankInfo[] All =
         {
             _001_SyntetickeZvuky.Info,
+            _002_GeneralMIDI.Info,
             _003_MuseScore_General.Info,
             _004_Burea_Funeral_Chapel.Info,
             _005_Burea_Church_Ext.Info,

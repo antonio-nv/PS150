@@ -78,7 +78,7 @@ namespace PS150.UI.Windows
         private ToneEngine? _toneEngine;
         private AudioEngine? _audioEngine;
         private PS150.Core.Sampler.OplMidiSynth? _liveOpl;   // krok58: banka 8 pro živé hraní
-        // krok102: _liveGm (banka 2, Windows GM) byla zrušena - viz komentář u PlayAsync v GmPianoMidiPlayer.cs.
+        private GsWavetableLiveSynth? _liveGm;               // krok114: banka 2 pro živé hraní (vrácena zpátky, viz níž)
 
         // Statická reference, aby k aktuálnímu AudioEngine (varhany) mohly
         // přistoupit i jiné statické třídy jako VgaEngine (pro VU metr).
@@ -217,10 +217,29 @@ namespace PS150.UI.Windows
                 }
             }
 
-            // krok102: dřívější živé GM (banka 2, Windows "Microsoft GS Wavetable
-            // Synth" přes SharedGmOutput) bylo na výslovné přání uživatele ZRUŠENO -
-            // viz podrobné zdůvodnění v GmPianoMidiPlayer.cs u PlayAsync. Veškerý
-            // další vývoj (zpracování/syntéza/analýza) se teď soustředí jinam.
+            // krok114: banka 2 (Windows "Microsoft GS Wavetable Synth") pro ŽIVÉ
+            // hraní - vrácena zpátky, VEDLE banky 8 (OPL3) výš, ne místo ní.
+            // Na rozdíl od _liveOpl se GsWavetableLiveSynth NEVYTVÁŘÍ tady žádný
+            // "čip" ani se nic neotevírá - skutečný handle na Windows zařízení
+            // (GsWavetableHandle) si vyzvedne/vrátí SÁM, líně, teprve když se
+            // rejstřík zapne/vypne (viz SetUniversalProgram) - jinak by ho držela
+            // po celou dobu běhu appky a banka 2 by pak nešla použít NIKDY pro
+            // přehrávání souboru (GmPianoMidiPlayer/GsWavetableFileSynth) - jen
+            // jeden vlastník handle najednou, viz GsWavetableHandle.
+            // Žádné AttachLiveOpl-obdoba tady není potřeba - tahle banka
+            // neprodukuje žádný ISampleProvider k namíchání (zvuk jde mimo
+            // mixpult rovnou do Windows), jen se registruje jako "exclusive"
+            // (jeden program najednou) přesně stejným obecným mechanismem jako
+            // OPL3 výš (RegisterExclusiveBank/RegisterHardStop, krok61/66).
+            _liveGm = new GsWavetableLiveSynth();
+            int gmCount = ToneEngine.RegisterGeneralMidiBank(PS150.Core.Banks._002_GeneralMIDI.Number);
+            _audioEngine.RegisterExclusiveBank(
+                PS150.Core.Banks._002_GeneralMIDI.Number,
+                program => _liveGm?.SetUniversalProgram(program));
+            _audioEngine.RegisterHardStop(
+                PS150.Core.Banks._002_GeneralMIDI.Number,
+                () => _liveGm?.StopAllNotesHard());
+            Debug.WriteLine($"[App] Živé Windows GM: {gmCount} rejstříků");
 
             // krok17/19: banky SF2 se načítají na pozadí (program mezitím hraje syntetické zvuky).
             // NATVRDO ze složky "sf2" vedle exe (nezávisle na settings.json): 003 MuseScore_General, 005 Bureå Church Ext.
@@ -286,8 +305,20 @@ namespace PS150.UI.Windows
                     _liveOpl.SendEvent(oplEvent);
                 }
 
-                // krok102: dřívější stejný blok pro banku 2 (Windows GM) byl zrušen -
-                // viz komentář u OnStartup výš.
+                // krok114: banka 2 (Windows GM) - stejný vzor jako banka 8 (OPL3)
+                // výš, jen jiný cílový objekt (_liveGm). SendEvent uvnitř
+                // GsWavetableLiveSynth sám tiše neudělá nic, dokud rejstřík
+                // není zapnutý (_device == null) - NoteOn/NoteOff navíc i mimo
+                // aktivní banku 2 jsou tedy neškodné stejně jako u OPL3 výš.
+                if (_liveGm != null && evt.Channel != ToneEngine.DrumChannel
+                    && (!isNoteOn || (OrganEngine?.ActiveRegisters.Any(r => r.Bank == PS150.Core.Banks._002_GeneralMIDI.Number) ?? false)))
+                {
+                    ChannelEvent gmEvent = isNoteOn
+                        ? new NoteOnEvent((SevenBitNumber)evt.Note.Number, (SevenBitNumber)Math.Clamp((int)Math.Round(evt.Velocity * 127), 1, 127))
+                        : new NoteOffEvent((SevenBitNumber)evt.Note.Number, (SevenBitNumber)0);
+                    gmEvent.Channel = (FourBitNumber)0;
+                    _liveGm.SendEvent(gmEvent);
+                }
 
                 Debug.WriteLine($"[{evt.Source}] {evt.Type} | Nota: {evt.Note.Number} ({evt.Note.FrequencyHz:F1} Hz)");
             };

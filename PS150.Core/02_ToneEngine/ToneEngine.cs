@@ -344,10 +344,37 @@ namespace PS150.Core.ToneEngine
             return count;
         }
 
-        // krok102: RegisterGeneralMidiBank (banka 2, Windows GM) a pomocná
-        // GeneralMidiNames.cs byly smazané - viz komentář u PlayAsync v
-        // GmPianoMidiPlayer.cs. RegisterOp2Bank výš (banka 8, OPL3) zůstává,
-        // ta na Windows nijak nezávisí.
+        /// <summary>
+        /// krok114: obnoveno po smazání v kroku102 - obdoba RegisterOp2Bank, ale
+        /// pro banku 2 (Windows "Microsoft GS Wavetable Synth"). Zapíše 128
+        /// melodických rejstříků (GM program 1-128, "lidské" číslování stejné
+        /// jako Rej/UniR jinde) se jmény z GeneralMidiNames.Melodic. Stejně jako
+        /// u OPL3 (InstrumentType.External) odsud NEJDE žádný skutečný zvuk -
+        /// ten hraje buď GsWavetableFileSynth (přehrávání souboru,
+        /// GmPianoMidiPlayer.cs), nebo GsWavetableLiveSynth (živé hraní,
+        /// App.xaml.cs) - tohle slouží jen k tomu, aby šel rejstřík
+        /// zobrazit/zapnout/vypnout ve formuláři (Mel:/Bic:/Banka) stejně jako
+        /// kterýkoliv jiný. Bicí (kanál D10) se tu neregistrují vůbec - GM má
+        /// na kanálu D10 jen jednu univerzální bicí sadu, žádné přepínání kitů
+        /// jako rejstřík (stejné omezení jako u banky 8/OPL3).
+        /// </summary>
+        public static int RegisterGeneralMidiBank(int bankNumber)
+        {
+            int count = 0;
+            var names = PS150.Core.Sampler.GeneralMidiNames.Melodic;
+            for (int i = 0; i < names.Length; i++)
+            {
+                int number = i + 1;   // GM program 1-128, stejná konvence jako v Rej
+                var preset = new VoicePreset
+                {
+                    Name = names[i],
+                    Number = number,
+                    Instrument = InstrumentType.External
+                };
+                if (_presetRegistry.TryAdd(new RegisterId(bankNumber, number), preset)) count++;
+            }
+            return count;
+        }
 
         // krok16: dotazy na registr pro formulář (banky, čísla rejstříků v bance, jméno rejstříku).
 
