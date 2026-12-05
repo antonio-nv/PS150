@@ -25,9 +25,27 @@ namespace PS150.Analyzer
         private float _maxPeak = 0;
 
         private DateTime _lastRenderTime = DateTime.MinValue;
-        private bool _isFrozen = false;
         private bool _waitForSnap = false;
         private bool _isMeasuringSnap = false;
+
+        // krok28/32: zachycené kroky rozestavěné sekvence (Kroků >= 2, mód
+        // VARHANY) - klíč je INDEX KROKU (0-based, NE MIDI nota - viz
+        // _sequenceStepIndex níž), hodnota je (MIDI nota, seznam (poměr k
+        // dominantě, poměrná amplituda)), přesně jak to vrací
+        // AnalyzeOrganSubAndHarmonics (krok32: poměr je teď SKUTEČNÉ, nezaokrouhlené
+        // číslo, ne index celočíselné harmonické). Díky klíčování podle kroku
+        // (ne podle noty) jde kdykoli ◀/▶ přepnout zpátky na libovolný už
+        // zachycený krok a přepsat ho novým SNAPem, aniž by se to dotklo
+        // ostatních kroků - viz BtnPrevNote_Click/BtnNextNote_Click.
+        // Z tohohle se v ExportAmplitudeEnvelopeMethod poskládá hotová metoda
+        // presetu s AmplitudeEnvelope - viz BtnExportSequence_Click.
+        private readonly System.Collections.Generic.Dictionary<int, (int MidiNote, System.Collections.Generic.List<(double Ratio, double Amp)> Harmonics)> _sequenceCaptures
+            = new System.Collections.Generic.Dictionary<int, (int MidiNote, System.Collections.Generic.List<(double Ratio, double Amp)> Harmonics)>();
+
+        // krok28: který krok rozestavěné sekvence je teď "na mušce" - SNAP ho
+        // zachytí/přepíše, ◀/▶ mezi kroky PŘEPÍNAJÍ (0-based index), ale NIC
+        // nemění na vybrané notě/oktávě - tu pořád zadáváš ručně v comboboxech.
+        private int _sequenceStepIndex = 0;
 
         public MainWindow()
         {
@@ -36,6 +54,8 @@ namespace PS150.Analyzer
             InitFftOptions();
             InitNoteSelectors();
             SetupPlot();
+            UpdateFrequencyAxisTicks(); // krok27: přepíše výchozí "kulaté" popisky z SetupPlot oktávami výchozí noty
+            UpdateModeVisibility(); // krok33: výchozí mód je ŠUM (IsSelected v XAML) - hned schovat nepatřičné ovládací prvky
             StartAudioCapture();
         }
 
@@ -55,16 +75,36 @@ namespace PS150.Analyzer
             ComboOctave.SelectedItem = "2"; // výchozí A2, jako v dosavadních příkladech
 
             // krok25: počet předem plánovaných tónů sekvence - 1 = bez aproximace
-            // (jako doteď), 2+ = má smysl krok (půltóny) mezi nimi, viz
-            // ComboStepCount_SelectionChanged níž.
+            // (jako doteď), 2+ = zapne ukládání do sekvence pro export (viz
+            // CaptureSequenceTone). krok27: žádný "Krok (půltóny)" mezi nimi už
+            // není - rejstříky se měří po 2-3 bodech přes celé oktávy, ne po
+            // hustých půltónových krocích, takže se každý naplánovaný tón zadává
+            // přímo v comboboxech Nota/Oktáva, ne přes vypočtený interval.
             ComboStepCount.ItemsSource = System.Linq.Enumerable.Range(1, 8)
                 .Select(n => n.ToString(CultureInfo.InvariantCulture)).ToList();
             ComboStepCount.SelectedItem = "1";
 
             UpdateHelmholtzLabel(); // pro jistotu, i kdyby SelectionChanged výš nestihl proběhnout
+            UpdateSequenceStepDisplay();
         }
 
-        private void NoteCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateHelmholtzLabel();
+        private void NoteCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            UpdateHelmholtzLabel();
+            UpdateFrequencyAxisTicks();
+        }
+
+        // krok28: změna počtu plánovaných kroků - aktuální index sekvence
+        // se ořízne, ať nezůstane mimo rozsah, zobrazení "Krok X/N" se
+        // aktualizuje a znovu se vyhodnotí, jestli je sekvence kompletní
+        // (Export metody).
+        private void ComboStepCount_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            int maxIndex = Math.Max(0, GetStepCount() - 1);
+            if (_sequenceStepIndex > maxIndex) _sequenceStepIndex = maxIndex;
+            UpdateSequenceStepDisplay();
+            UpdateExportEnabled();
+        }
 
         private int GetStepCount()
         {
@@ -72,16 +112,46 @@ namespace PS150.Analyzer
             return 1;
         }
 
-        // krok25: "Krok (půltóny)" dává smysl jen u sekvence 2 a víc tónů -
-        // s jedním tónem se žádná aproximace nepoužije, je to prostý jednorázový
-        // rozbor jako doteď.
-        private void ComboStepCount_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (LblNoteStep == null || TxtNoteStep == null) return; // při startu, než se XAML dotáhne
+        // krok33: 0 = VARHANY, 1 = ZVON, 2 = ŠUM - viz ComboMagicMode v XAML.
+        private const int ModeOrgan = 0;
+        private const int ModeBell = 1;
+        private const int ModeNoise = 2;
 
-            var visibility = GetStepCount() >= 2 ? Visibility.Visible : Visibility.Collapsed;
-            LblNoteStep.Visibility = visibility;
-            TxtNoteStep.Visibility = visibility;
+        private void ComboMagicMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            UpdateModeVisibility();
+        }
+
+        // krok33: úklid - každý mód Kouzla potřebuje jiný podmnožinu ovládacích
+        // prvků. VARHANY: nota (dominanta) + vícebodová sekvence + export.
+        // ZVON: nota (dominanta, podle níž se počítají poměry alikvot stejně
+        // jako u píšťal) + export, ale VŽDY jen jedno jediné měření (jeden
+        // úder) - žádná sekvence, Kroků se proto vynutí na 1. ŠUM: nemá výšku
+        // ani export VoicePresetu (zatím) - schová se nota, sekvence, SNAP
+        // i export úplně.
+        private void UpdateModeVisibility()
+        {
+            if (PanelNote == null) return; // při startu, než se XAML dotáhne
+
+            int mode = ComboMagicMode.SelectedIndex;
+            bool isOrgan = mode == ModeOrgan;
+            bool isNoise = mode == ModeNoise;
+
+            PanelNote.Visibility = isNoise ? Visibility.Collapsed : Visibility.Visible;
+            PanelSequence.Visibility = isOrgan ? Visibility.Visible : Visibility.Collapsed;
+            BtnSnap.Visibility = isNoise ? Visibility.Collapsed : Visibility.Visible;
+            PanelExport.Visibility = isNoise ? Visibility.Collapsed : Visibility.Visible;
+
+            // ZVON (a kdyby ŠUM časem taky dostal export) je vždycky "jedno
+            // měření" - vynutíme Kroků=1, ať sdílená sekvenční logika
+            // (GetStepCount/CaptureSequenceTone/UpdateExportEnabled) funguje
+            // beze změny a Export je aktivní hned po prvním úspěšném SNAPu.
+            if (!isOrgan && ComboStepCount != null)
+                ComboStepCount.SelectedItem = "1";
+
+            // Přepnutí módu vždycky začíná čistou sekvencí, ať do exportu
+            // nezůstanou viset záznamy z předchozího módu/rejstříku.
+            ResetSequence("[SEKVENCE] Nový mód Kouzla - vynulováno.");
         }
 
         // krok25: tradiční varhanářské/hudební označení oktávy (subkontra, kontra,
@@ -139,29 +209,40 @@ namespace PS150.Analyzer
             ComboOctave.SelectedItem = (midiNote / 12 - 1).ToString(CultureInfo.InvariantCulture);
         }
 
-        // krok24: "pokračovat sekvencí" - šipky posunou vybranou notu o Krok
-        // půltónů (výchozí 4 = tvoje A/Cis/F), ať se tabulkou not nemusí
-        // listovat ručně po jedné.
-        private void BtnNextNote_Click(object sender, RoutedEventArgs e) => StepNote(+1);
-        private void BtnPrevNote_Click(object sender, RoutedEventArgs e) => StepNote(-1);
+        // krok28: ◀/▶ teď přepínají mezi KROKY rozestavěné sekvence (index
+        // _sequenceStepIndex), NE mezi půltóny/notami - Nota/Oktáva se tím
+        // vůbec nemění, pořád je zadáváš ručně pro aktuální krok sám. Mimo
+        // sekvenci (Kroků=1) obě tlačítka jen zůstanou na jediném kroku 1/1,
+        // nic se neděje - note navigaci přes ně žádnou neprovádíme.
+        private void BtnNextNote_Click(object sender, RoutedEventArgs e) => StepSequenceIndex(+1);
+        private void BtnPrevNote_Click(object sender, RoutedEventArgs e) => StepSequenceIndex(-1);
 
-        private void StepNote(int direction)
+        private void StepSequenceIndex(int direction)
         {
-            // krok25: u jediného naplánovaného tónu (Kroků=1) nemá interval
-            // žádný smysl - šipky prostě jedou po půltónech. Teprve od dvou
-            // kroků se použije zadaný interval z (teď viditelného) pole.
-            int step = 1;
-            if (GetStepCount() >= 2 && int.TryParse(TxtNoteStep.Text, out int parsed) && parsed > 0)
-                step = parsed;
+            int maxIndex = Math.Max(0, GetStepCount() - 1);
+            _sequenceStepIndex = Math.Clamp(_sequenceStepIndex + direction, 0, maxIndex);
+            UpdateSequenceStepDisplay();
+        }
 
-            SetSelectedMidiNote(GetSelectedMidiNote() + direction * step);
+        // krok28: jen zobrazení "Krok X/N" - NENÍ to zadávací pole, mění se
+        // výhradně přes ◀/▶ (StepSequenceIndex) nebo při změně Kroků.
+        private void UpdateSequenceStepDisplay()
+        {
+            if (TxtSequenceStep == null) return; // při startu, než se XAML dotáhne
+            int planned = GetStepCount();
+            TxtSequenceStep.Text = string.Format(CultureInfo.InvariantCulture, "{0}/{1}", _sequenceStepIndex + 1, planned);
         }
 
 
 
 
 
-        private void ApplyMagicAnalysis(double[] freqsLog, double[] magnitudesDb, double[] freqsHz)
+        // krok29: volá se teď na KAŽDÉM kompletním snímku (graf i rozbor běží
+        // pořád živě, žádné zamrzávání) - "isSnapCapture" říká, jestli je
+        // tenhle konkrétní snímek ten, co vznikl kvůli stisku SNAP (viz
+        // OnAudioDataAvailable), a smí se tedy zapsat do sekvence. Sekvenční
+        // stavový řádek se ale ukazuje VŽDY (i mezi SNAPy), ať je vidět postup.
+        private void ApplyMagicAnalysis(double[] freqsLog, double[] magnitudesDb, double[] freqsHz, bool isSnapCapture)
         {
             int selectedMode = ComboMagicMode.SelectedIndex;
             string resultText = "";
@@ -169,11 +250,48 @@ namespace PS150.Analyzer
             switch (selectedMode)
             {
                 case 0: // 🎹 VARHANY: Píky seřazené podle síly + násobky (včetně subharmonických < 1.0x)
-                    resultText = AnalyzeOrganSubAndHarmonics(freqsHz, magnitudesDb);
+                    resultText = AnalyzeOrganSubAndHarmonics(freqsHz, magnitudesDb, out var harmonics);
+
+                    // krok26/28/29/30: sekvence (i jednokroková, Kroků=1 - jediný
+                    // tón, žádná aproximace) se zapisuje do aktuálního kroku
+                    // (_sequenceStepIndex, přepínaný ◀/▶) JEN na snímku vzniklém
+                    // ze SNAP. Stav sekvence (i chybu zápisu, když se tenhle snímek
+                    // nepodařilo vyhodnotit) se dopisuje pod výpis PRŮBĚŽNĚ, při
+                    // každém živém snímku - ne jen po úspěšném zápisu, ať je vidět,
+                    // že SNAP něco nezachytil, a ne jen ticho.
+                    if (isSnapCapture)
+                    {
+                        if (harmonics != null)
+                        {
+                            CaptureSequenceTone(_sequenceStepIndex, GetSelectedMidiNote(), harmonics);
+                        }
+                        else
+                        {
+                            resultText += "\n\n[SEKVENCE] SNAP se NEPOVEDLO zapsat - analýza nenašla žádnou harmonickou (viz zpráva výš). Krok zůstává nezachycen, zkus SNAP znovu.";
+                        }
+                    }
+                    resultText += "\n\n" + BuildSequenceStatusLine();
                     break;
 
-                case 1: // 🔔 ZVONY: Dominantní inharmonické čáry + koeficienty
-                    resultText = AnalyzeBellPikes(freqsHz, magnitudesDb);
+                case 1: // 🔔 ZVONY: stejný princip jako VARHANY (dominanta podle
+                        // zadané noty + VŠECHNA lokální maxima jako poměr k ní),
+                        // ale vždycky jen JEDNO měření (jeden úder) - Kroků je
+                        // vynuceno na 1 (viz UpdateModeVisibility), takže Export
+                        // je aktivní hned po prvním úspěšném SNAPu.
+                    resultText = AnalyzeBellSubAndHarmonics(freqsHz, magnitudesDb, out var bellHarmonics);
+
+                    if (isSnapCapture)
+                    {
+                        if (bellHarmonics != null)
+                        {
+                            CaptureSequenceTone(_sequenceStepIndex, GetSelectedMidiNote(), bellHarmonics);
+                        }
+                        else
+                        {
+                            resultText += "\n\n[SEKVENCE] SNAP se NEPOVEDLO zapsat - analýza nenašla žádnou harmonickou (viz zpráva výš). Zkus SNAP znovu.";
+                        }
+                    }
+                    resultText += "\n\n" + BuildSequenceStatusLine();
                     break;
 
                 case 2: // 🥁 ŠUMY: Detekce vrcholku kopce, šířky základny a spádu v dB
@@ -184,16 +302,50 @@ namespace PS150.Analyzer
             TxtMagicOutput.Text = resultText;
         }
 
-        // 🎹 KOUZLO 1: VARHANY (krok23: dominanta podle zadané noty, roztřídění
-        // VŠECH píků na nejbližší celočíselný násobek s vyřazením ústřelů)
+        // 🎹 KOUZLO 1: VARHANY (krok32: dominanta podle zadané noty, VŠECHNA
+        // lokální maxima v celém spektru jako samostatné alikvoty, se SKUTEČNÝM
+        // (nezaokrouhleným) poměrem k dominantě - nižší i vyšší než 1.0,
+        // soudělná i nesoudělná. U reálné píšťaly nemá smysl předpokládat
+        // čistou harmonickou řadu jako u struny/zvonu.)
         private string AnalyzeOrganSubAndHarmonics(double[] freqs, double[] dbs)
         {
-            var pikes = FindAllPikes(freqs, dbs, -75.0); // Hledáme píky nad -75 dB
-            if (pikes.Count == 0) return "[VARHANY] Žádný výrazný tón nenalezen (nízký signál).";
+            return AnalyzeOrganSubAndHarmonics(freqs, dbs, out _);
+        }
+
+        // krok26/32: stejná analýza jako doteď (beze změny chování/výstupu pro
+        // Kroků=1), jen navíc přes "out" vrací STRUKTUROVANÁ data (poměr k
+        // dominantě + poměrná amplituda), ne jen hotový text - aby je šlo
+        // ukládat do _sequenceCaptures pro pozdější export AmplitudeEnvelope
+        // (viz CaptureSequenceTone / ExportAmplitudeEnvelopeMethod níž).
+        // "harmonics" zůstane null, pokud se analýza nepovedla (žádný pík).
+        private string AnalyzeOrganSubAndHarmonics(double[] freqs, double[] dbs, out System.Collections.Generic.List<(double Ratio, double Amp)> harmonics)
+            => AnalyzeDominantAndPartials(freqs, dbs, "VARHANY", -75.0, out harmonics);
+
+        // krok33: ZVON - stejný princip jako u VARHAN (dominanta podle zadané
+        // noty + VŠECHNA lokální maxima jako jejich syrový poměr k ní), žádný
+        // samostatný algoritmus navíc - u reálné píšťaly i zvonu stejně nemá
+        // smysl předpokládat čistou harmonickou řadu. Jediný rozdíl je nižší
+        // práh (-70 dB, zvon zvoní hlasitěji/čistěji než tichá píšťala) a jiný
+        // popisek ve výpisu.
+        private string AnalyzeBellSubAndHarmonics(double[] freqs, double[] dbs, out System.Collections.Generic.List<(double Ratio, double Amp)> harmonics)
+            => AnalyzeDominantAndPartials(freqs, dbs, "ZVON", -70.0, out harmonics);
+
+        // krok32/33: společné jádro pro VARHANY i ZVON - najde dominantu v
+        // okolí vybrané noty (±50 centů), vezme VŠECHNA lokální maxima v
+        // celém spektru (nižší i vyšší než dominanta, soudělná i nesoudělná),
+        // jejich SKUTEČNÝ (nezaokrouhlený) poměr k dominantě, omezené jen na
+        // "maxPartialCount" nejsilnějších, a normalizuje amplitudy podle
+        // NEJSILNĚJŠÍ z nich (= 1.0000).
+        private string AnalyzeDominantAndPartials(double[] freqs, double[] dbs, string modeLabel, double minDbThreshold, out System.Collections.Generic.List<(double Ratio, double Amp)> harmonics)
+        {
+            harmonics = null;
+
+            var pikes = FindAllPikes(freqs, dbs, minDbThreshold);
+            if (pikes.Count == 0) return string.Format(CultureInfo.InvariantCulture, "[{0}] Žádný výrazný tón nenalezen (nízký signál).", modeLabel);
 
             // krok24: dominanta se hledá JEN v okolí vybrané noty z ComboNoteName/
             // ComboOctave (±50 centů - s rezervou pokryje jiný komorní tón i
-            // temperaturu i rozladění konkrétní píšťaly).
+            // temperaturu i rozladění konkrétní píšťaly/zvonu).
             int expectedNote = GetSelectedMidiNote();
             double expectedFreq = MidiNoteToFrequency(expectedNote);
             double lo = expectedFreq * Math.Pow(2.0, -50.0 / 1200.0);
@@ -202,89 +354,65 @@ namespace PS150.Analyzer
 
             if (inWindow.Count == 0)
                 return string.Format(CultureInfo.InvariantCulture,
-                    "[VARHANY] V okolí noty {0}{1} ({2:F1} Hz ±50 centů) nebyl nalezen žádný pík.",
-                    NoteNames[expectedNote % 12], expectedNote / 12 - 1, expectedFreq);
+                    "[{0}] V okolí noty {1}{2} ({3:F1} Hz ±50 centů) nebyl nalezen žádný pík.",
+                    modeLabel, NoteNames[expectedNote % 12], expectedNote / 12 - 1, expectedFreq);
 
             var mainPeak = inWindow.OrderByDescending(p => p.Db).First();
             double fMax = mainPeak.Freq;
 
-            // krok23: KAŽDÝ nalezený pík roztřídíme podle nejbližšího celého násobku
-            // fMax. Co se do tolerance (v centech) nevejde, je ústřel (brum, vítr,
-            // odraz v místnosti) a zahodí se. Frekvence alikvoty se bere PŘESNĚ
-            // jako n * fMax (čistě harmonický model), ne naměřená syrová hodnota -
-            // ta drobná odchylka je skoro jistě jen šum/rozladění, ne záměr.
-            const double toleranceCents = 45.0;
-            const int maxHarmonic = 24;
+            // krok32: ŽÁDNÉ zaokrouhlování na nejbližší celý násobek a žádné
+            // zahazování "ústřelů" podle tolerance v centech - bereme VŠECHNA
+            // nalezená lokální maxima v celém spektru, s jejich SKUTEČNÝM
+            // (nezaokrouhleným) poměrem k fMax. Omezujeme jen POČET alikvot
+            // (nejsilnějších "maxPartialCount"), ať preset nenabobtná do
+            // stovek harmonických ze šumu - ne jejich poměr k dominantě.
+            const int maxPartialCount = 24;
 
-            var classified = new List<(int N, double Db)>();
-            int rejected = 0;
-            foreach (var p in pikes)
-            {
-                double ratio = p.Freq / fMax;
-                int n = (int)Math.Round(ratio);
-                if (n < 1 || n > maxHarmonic) { rejected++; continue; }
-
-                double deviationCents = 1200.0 * Math.Log2(ratio / n);
-                if (Math.Abs(deviationCents) > toleranceCents) { rejected++; continue; }
-
-                classified.Add((n, p.Db));
-            }
-
-            if (classified.Count == 0)
-                return "[VARHANY] Žádná alikvota se nepodařila spárovat s celočíselným násobkem dominanty.";
-
-            // Víc píků na stejné harmonické (postranní lalok okna apod.) -> necháme jen nejsilnější.
-            var best = classified
-                .GroupBy(h => h.N)
-                .Select(g => g.OrderByDescending(h => h.Db).First())
-                .OrderBy(h => h.N)
+            var allRatios = pikes
+                .Select(p => (Ratio: p.Freq / fMax, Db: p.Db))
+                .OrderByDescending(p => p.Db)
+                .Take(maxPartialCount)
+                .OrderBy(p => p.Ratio)
                 .ToList();
 
-            double mainDb = best.First(h => h.N == 1).Db; // 1. harmonická = fMax, vždy přítomná
+            if (allRatios.Count == 0)
+                return string.Format(CultureInfo.InvariantCulture, "[{0}] Žádná alikvota se nepodařila najít.", modeLabel);
 
-            var ratios = best.Select(h => (double)h.N).ToList();
-            var relDbs = best.Select(h => h.Db - mainDb).ToList();
+            // krok31: normalizace podle NEJSILNĚJŠÍ nalezené alikvoty (ne podle
+            // základního tónu/1. harmonické jako dřív) - u slabšího/šumnějšího
+            // signálu (slabý mikrofon) se běžně stává, že nějaký overtón je
+            // hlasitější než základní tón, a amplitudy pak vycházely přes 1.0.
+            // Takhle je vždycky nejsilnější alikvota přesně 1.0000 a všechny
+            // ostatní úměrně pod ní.
+            double maxDb = allRatios.Max(p => p.Db);
+
+            var ratios = allRatios.Select(p => p.Ratio).ToList();
+            var relDbs = allRatios.Select(p => p.Db - maxDb).ToList();
             var amps = relDbs.Select(db => Math.Pow(10.0, db / 20.0)).ToList();
 
+            // krok26/32: totéž, co ratiosLine/ampsLine níž potřebují na výpis, ale
+            // ve strukturované podobě pro volajícího (sekvence/export).
+            harmonics = new System.Collections.Generic.List<(double Ratio, double Amp)>();
+            for (int i = 0; i < ratios.Count; i++)
+            {
+                harmonics.Add((ratios[i], amps[i]));
+            }
+
             string ratiosLine = "PartialRatios    = new[] { " +
-                string.Join(", ", ratios.Select(r => r.ToString("F2", CultureInfo.InvariantCulture))) + " },";
+                string.Join(", ", ratios.Select(r => r.ToString("F3", CultureInfo.InvariantCulture))) + " },";
             string ampsLine = "PartialAmplitudes = new[] { " +
                 string.Join(", ", amps.Select(a => a.ToString("F4", CultureInfo.InvariantCulture))) + " },";
             string dbLine = "// dB (info):        " +
                 string.Join(" | ", relDbs.Select(db => db.ToString("F1", CultureInfo.InvariantCulture)));
 
             return string.Format(CultureInfo.InvariantCulture,
-                "[VARHANY] DOMINANTA = {0:F2} Hz ({1:F1} dBFS) | vyřazeno jako ústřel: {2}\n",
-                fMax, mainPeak.Db, rejected) +
+                "[{0}] DOMINANTA = {1:F2} Hz ({2:F1} dBFS) | lokálních maxim ve spektru: {3}, použito nejsilnějších: {4}\n",
+                modeLabel, fMax, mainPeak.Db, pikes.Count, allRatios.Count) +
                    ratiosLine + "\n" + ampsLine + "\n" + dbLine;
         }
 
         // krok23: MIDI nota -> frekvence (A4 = 440 Hz = MIDI 69).
         private static double MidiNoteToFrequency(int midiNote) => 440.0 * Math.Pow(2.0, (midiNote - 69) / 12.0);
-
-        // 🔔 KOUZLO 2: ZVONY (Přesná spektrální analýza inharmonických piků)
-        private string AnalyzeBellPikes(double[] freqs, double[] dbs)
-        {
-            var pikes = FindAllPikes(freqs, dbs, -70.0);
-            if (pikes.Count == 0) return "[ZVON] Žádný úder nenalezen.";
-
-            var mainPeak = pikes.OrderByDescending(p => p.Db).First();
-            double fMax = mainPeak.Freq;
-
-            // Top 10 píků seřazených podle síly
-            var topPikes = pikes.OrderByDescending(p => p.Db).Take(10).ToList();
-
-            var lines = new System.Collections.Generic.List<string>();
-            foreach (var p in topPikes)
-            {
-                double ratio = p.Freq / fMax;
-                lines.Add(string.Format(CultureInfo.InvariantCulture,
-                    "{0:F1}Hz ({1:F4}x | {2:F1}dB)", p.Freq, ratio, p.Db));
-            }
-
-            return string.Format(CultureInfo.InvariantCulture, "[ZVON] Hlavní pík: {0:F1} Hz\n", fMax) +
-                   $"Inharmonická řada čár: " + string.Join(" | ", lines);
-        }
 
         // 🥁 KOUZLO 3: ŠUMY A FUKY (Popis geometrie kopce pro ruční přepis)
 
@@ -406,13 +534,277 @@ namespace PS150.Analyzer
 
 
 
+        // krok29: SNAP už nic "nezamrazuje" - graf i rozbor běží pořád živě
+        // (viz ProcessFFT), SNAP jen zajistí, že se zahodí starý/rozečtený
+        // buffer (_waitForSnap) a že se PRÁVĚ ten nejbližší kompletní snímek po
+        // zmáčknutí označí jako "tenhle se má zachytit do sekvence" (viz
+        // OnAudioDataAvailable/ApplyMagicAnalysis).
         private void BtnSnap_Click(object sender, RoutedEventArgs e)
         {
-            _isFrozen = false;          // Odmrazíme graf
             _waitForSnap = true;        // Vyhodíme starý buffer
             _isMeasuringSnap = true;    // Nastavíme příznak pro audio vlákno
 
             BtnSnap.Content = "⏳ MĚŘÍM...";
+        }
+
+        // krok28: uloží/přepíše zachycený AKTUÁLNÍ KROK sekvence (klíčováno
+        // indexem kroku, ne notou - viz _sequenceCaptures výš) a podle toho,
+        // jestli jsou zachycené VŠECHNY naplánované kroky, povolí/zakáže export.
+        private void CaptureSequenceTone(int stepIndex, int midiNote, System.Collections.Generic.List<(double Ratio, double Amp)> harmonics)
+        {
+            _sequenceCaptures[stepIndex] = (midiNote, harmonics);
+            UpdateExportEnabled();
+        }
+
+        // krok28/30: export je aktivní, jen když jsou zachycené VŠECHNY kroky
+        // 0..GetStepCount()-1 - i jediný (Kroků=1, viz ExportAmplitudeEnvelopeMethod,
+        // tam se pak exportuje obyčejný plochý preset bez AmplitudeEnvelope).
+        // Vrácení se na starší krok a jeho přepsání export nedeaktivuje, dokud
+        // nepřijde výslovně "Nová sekvence".
+        private void UpdateExportEnabled()
+        {
+            int planned = GetStepCount();
+            bool complete = System.Linq.Enumerable.Range(0, planned).All(i => _sequenceCaptures.ContainsKey(i));
+            BtnExportSequence.IsEnabled = complete;
+        }
+
+        private string BuildSequenceStatusLine()
+        {
+            int planned = GetStepCount();
+            var parts = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < planned; i++)
+            {
+                string marker = i == _sequenceStepIndex ? "*" : "";
+                parts.Add(_sequenceCaptures.TryGetValue(i, out var captured)
+                    ? string.Format(CultureInfo.InvariantCulture, "{0}{1}:{2}", i + 1, marker, FormatHelmholtz(captured.MidiNote))
+                    : string.Format(CultureInfo.InvariantCulture, "{0}{1}:--", i + 1, marker));
+            }
+
+            int capturedCount = System.Linq.Enumerable.Range(0, planned).Count(i => _sequenceCaptures.ContainsKey(i));
+            return string.Format(CultureInfo.InvariantCulture,
+                "[SEKVENCE] Zachyceno {0}/{1} kroků ({2}) - * = aktuální krok", capturedCount, planned, string.Join(", ", parts));
+        }
+
+        // krok26/28: "Nová sekvence" - zahodí dosud zachycené kroky i vrátí
+        // index kroku na začátek, ať se dá rozjet nový rejstřík bez restartu
+        // Analyzeru.
+        private void BtnSequenceReset_Click(object sender, RoutedEventArgs e)
+        {
+            ResetSequence("[SEKVENCE] Vynulováno - zachyť kroky znovu od prvního (nejhlubšího).");
+        }
+
+        // krok33: společné jádro pro ruční "Nová sekvence" i pro automatický
+        // reset při přepnutí módu Kouzla (viz UpdateModeVisibility).
+        private void ResetSequence(string statusMessage)
+        {
+            _sequenceCaptures.Clear();
+            _sequenceStepIndex = 0;
+            UpdateSequenceStepDisplay();
+            UpdateExportEnabled();
+            TxtMagicOutput.Text = statusMessage;
+        }
+
+        // krok26/29: ze všech dosud zachycených kroků sekvence poskládá hotovou
+        // metodu presetu s AmplitudeEnvelope (přímo ke zkopírování do
+        // _001_199_organ.cs, stejný tvar jako ruční vzor _108_VoxCelesta) a
+        // rovnou ji zkopíruje do schránky (Ctrl+V), ať se nemusí ručně
+        // vybírat text z TxtMagicOutput.
+        private void BtnExportSequence_Click(object sender, RoutedEventArgs e)
+        {
+            if (!BtnExportSequence.IsEnabled)
+            {
+                TxtMagicOutput.Text = "[EXPORT] Sekvence ještě není kompletní - chybí zachytit některý krok (viz stav pod grafem po SNAPu).";
+                return;
+            }
+
+            string code = ExportAmplitudeEnvelopeMethod();
+
+            // krok33: cílový soubor presetů se liší podle módu - VARHANY jdou
+            // do _001_199_organ.cs, ZVON do nějakého _4xx_zvon_*.cs (podle
+            // vzoru _400_zvon_Zikmund.cs).
+            string targetFileHint = ComboMagicMode.SelectedIndex == ModeBell
+                ? "_4xx_zvon_*.cs (podle vzoru _400_zvon_Zikmund.cs)"
+                : "_001_199_organ.cs";
+
+            try
+            {
+                System.Windows.Clipboard.SetText(code);
+                TxtMagicOutput.Text = code + $"\n\n[EXPORT] Zkopírováno do schránky (Ctrl+V) - vlož přímo do {targetFileHint}.";
+            }
+            catch (Exception ex)
+            {
+                // Schránka bývá občas zamčená jinou aplikací - kód i tak
+                // zůstane čitelný v TxtMagicOutput, jen ho zkopíruj ručně.
+                TxtMagicOutput.Text = code + "\n\n[EXPORT] Do schránky se zkopírovat nepodařilo (" + ex.Message + ") - zkopíruj ručně z textu výš.";
+            }
+        }
+
+        // krok26/28/32: PartialRatios se bere jako SJEDNOCENÍ (union) všech
+        // naměřených alikvot napříč CELOU sekvencí - jenže teď jsou to SYROVÁ
+        // (nezaokrouhlená) čísla, ne indexy celočíselných harmonických, takže
+        // "stejná" alikvota ve dvou různých měřeních vyjde jako dvě BLÍZKÁ, ne
+        // nutně stejná čísla. Proto se shlukují (clusterují) podle centové
+        // tolerance (stejná ±45 centů jako dřív u celočíselného rozpoznávání) -
+        // každý shluk reprezentuje jednu alikvotu sdílenou napříč celou
+        // AmplitudeEnvelope, jeho výsledný poměr je průměr všech naměřených
+        // hodnot, co do něj spadly. U tónu, kde do daného shluku nespadla žádná
+        // vlastní alikvota, se dosadí amplituda 0.0 (fyzikálně odpovídá tomu,
+        // že na té výšce v tom rejstříku prostě vymizela - ne chyba měření).
+        // Zdroj dat je _sequenceCaptures.Values (seřazené podle MIDI noty, NE
+        // podle indexu kroku - ten sloužil jen k pořízení záznamu). ChiffFilterFreqHz/Q
+        // a ModType/ModSpeedHz/ModDepth analýza neřeší (nejdou z FFT snímku
+        // jednoho tónu rozumně vyčíst) - zůstávají jako výchozí hodnoty k
+        // doladění poslechem.
+        // krok33: plochý preset (bez AmplitudeEnvelope) pro jediný zachycený
+        // tón - sdíleno VARHANAMI (Kroků=1) i ZVONEM (vždycky, viz volání výš).
+        // ZVON navíc potřebuje "Instrument = InstrumentType.Bell" (jinak by
+        // VoicePreset skončil u výchozího varhanního enginu) a
+        // "PartialDecayRates" - BellVoice bez něj (nebo s jiným počtem prvků
+        // než PartialRatios) naměřené partiály TICHA ZAHODÍ a použije svůj
+        // vestavěný výchozí model zvonu (viz BellVoice konstruktor v Core) -
+        // takže pole musí být přítomné, i když ze STATICKÉHO snímku jednoho
+        // úderu se rychlost dozvuku jednotlivých partiálů změřit nedá (na to
+        // by bylo potřeba sledovat pokles amplitudy v čase, ne jeden snímek) -
+        // proto je to zatím jen placeholder (1.0 = žádný rozdíl v tlumení
+        // mezi partiály) k doladění poslechem, stejně jako ChiffFilter*/Mod*.
+        private string ExportFlatPreset((int MidiNote, System.Collections.Generic.List<(double Ratio, double Amp)> Harmonics) only, string name, int number, bool isBellMode)
+        {
+            var sbFlat = new System.Text.StringBuilder();
+            sbFlat.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                "    // krok30/33: vyexportováno z PS150.Analyzer - jediný zachycený tón ({0}), bez AmplitudeEnvelope.",
+                FormatHelmholtz(only.MidiNote)));
+            sbFlat.AppendLine("    // Čísla ZATÍM nezkontrolována poslechem - ChiffFilter*/Mod*" +
+                (isBellMode ? "/PartialDecayRates jsou jen výchozí odhady." : " jsou jen výchozí odhady."));
+            sbFlat.AppendLine(string.Format(CultureInfo.InvariantCulture, "    public static class _{0:D3}_{1}", number, name));
+            sbFlat.AppendLine("    {");
+            sbFlat.AppendLine("        public static VoicePreset Preset => new VoicePreset");
+            sbFlat.AppendLine("        {");
+            sbFlat.AppendLine(string.Format(CultureInfo.InvariantCulture, "            Name = \"{0}\",", name));
+            sbFlat.AppendLine(string.Format(CultureInfo.InvariantCulture, "            Number = {0},", number));
+            if (isBellMode)
+                sbFlat.AppendLine("            Instrument = InstrumentType.Bell,");
+            sbFlat.AppendLine("            PartialRatios = new[] { " +
+                string.Join(", ", only.Harmonics.Select(h => h.Ratio.ToString("F3", CultureInfo.InvariantCulture))) + " },");
+            sbFlat.AppendLine("            PartialAmplitudes = new[] { " +
+                string.Join(", ", only.Harmonics.Select(h => h.Amp.ToString("F4", CultureInfo.InvariantCulture))) + " },");
+            if (isBellMode)
+            {
+                string decayPlaceholders = string.Join(", ", Enumerable.Repeat("1.0", only.Harmonics.Count));
+                sbFlat.AppendLine("            PartialDecayRates = new[] { " + decayPlaceholders +
+                    " }, // TODO: rychlost dozvuku NEJDE z jednoho snímku (úderu) změřit - doladit poslechem (menší číslo = pomalejší dozvuk)");
+            }
+            sbFlat.AppendLine("            ChiffFilterFreqHz = 800.0, // TODO: doladit poslechem");
+            sbFlat.AppendLine("            ChiffFilterQ = 1.2,        // TODO: doladit poslechem");
+            sbFlat.AppendLine("            ModType = ModulationType.None,");
+            sbFlat.AppendLine("            ModSpeedHz = 0.0,");
+            sbFlat.AppendLine("            ModDepth = 0.0");
+            sbFlat.AppendLine("        };");
+            sbFlat.AppendLine("    }");
+            return sbFlat.ToString();
+        }
+
+        private string ExportAmplitudeEnvelopeMethod()
+        {
+            string name = string.IsNullOrWhiteSpace(TxtRegisterName.Text) ? "NovyRejstrik" : TxtRegisterName.Text.Trim();
+            int number = int.TryParse(TxtRegisterNumber.Text, out int parsedNumber) ? parsedNumber : 0;
+
+            var captured = _sequenceCaptures.Values.OrderBy(c => c.MidiNote).ToList();
+
+            // krok30/33: Kroků=1 - jediný zachycený tón, žádná aproximace napříč
+            // rejstříkem nedává smysl (nemáme podle čeho interpolovat) - obyčejný
+            // plochý preset bez AmplitudeEnvelope. U VARHAN jedno SNAP a hotovo
+            // (Kroků bylo nastaveno na 1 ručně); u ZVONU je to JEDINÝ možný
+            // způsob exportu (Kroků je vynuceno na 1 - viz UpdateModeVisibility),
+            // protože zvon se měří jedním úderem, ne sekvencí přes klaviaturu.
+            if (captured.Count == 1)
+            {
+                return ExportFlatPreset(captured[0], name, number, isBellMode: ComboMagicMode.SelectedIndex == ModeBell);
+            }
+
+            // krok32: seskupení (clusterování) syrových poměrů napříč sekvencí -
+            // seřadit všechny naměřené (poměr, amplituda, nota) vzestupně podle
+            // poměru a postupně je slučovat do shluků, dokud je další hodnota
+            // do ±45 centů od PRŮMĚRU dosavadního shluku; jinak založit nový.
+            const double clusterToleranceCents = 45.0;
+
+            var tagged = captured
+                .SelectMany(c => c.Harmonics.Select(h => (h.Ratio, h.Amp, Note: c.MidiNote)))
+                .OrderBy(p => p.Ratio)
+                .Select(p => (p.Ratio, p.Amp, p.Note, ClusterIndex: -1))
+                .ToList();
+
+            var clusterRatioSum = new System.Collections.Generic.List<double>();
+            var clusterCount = new System.Collections.Generic.List<int>();
+            for (int i = 0; i < tagged.Count; i++)
+            {
+                var item = tagged[i];
+                int assigned = -1;
+                if (clusterRatioSum.Count > 0)
+                {
+                    int lastIdx = clusterRatioSum.Count - 1;
+                    double clusterAvg = clusterRatioSum[lastIdx] / clusterCount[lastIdx];
+                    double deviationCents = 1200.0 * Math.Log2(item.Ratio / clusterAvg);
+                    if (Math.Abs(deviationCents) <= clusterToleranceCents) assigned = lastIdx;
+                }
+                if (assigned < 0)
+                {
+                    clusterRatioSum.Add(0.0);
+                    clusterCount.Add(0);
+                    assigned = clusterRatioSum.Count - 1;
+                }
+                clusterRatioSum[assigned] += item.Ratio;
+                clusterCount[assigned]++;
+                tagged[i] = (item.Ratio, item.Amp, item.Note, assigned);
+            }
+
+            var unionRatios = clusterRatioSum.Select((sum, i) => sum / clusterCount[i]).ToList();
+
+            // nejsilnější naměřená amplituda pro danou (notu, shluk) - většinou
+            // jen jedna hodnota, ale pro jistotu (dvě blízké alikvoty téže noty
+            // spadlé do stejného shluku) se bere ta silnější.
+            var bestByNoteCluster = new System.Collections.Generic.Dictionary<(int Note, int ClusterIndex), double>();
+            foreach (var t in tagged)
+            {
+                var key = (t.Note, t.ClusterIndex);
+                if (!bestByNoteCluster.TryGetValue(key, out double existing) || t.Amp > existing)
+                    bestByNoteCluster[key] = t.Amp;
+            }
+
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                "    // krok26/32: AmplitudeEnvelope vyexportován z PS150.Analyzer - {0} zachycených tónů ({1}), {2} shluků alikvot (tolerance ±{3:F0} centů).",
+                captured.Count, string.Join(", ", captured.Select(c => FormatHelmholtz(c.MidiNote))), unionRatios.Count, clusterToleranceCents));
+            sb.AppendLine("    // Čísla ZATÍM nezkontrolována poslechem - ChiffFilter*/Mod* jsou jen výchozí odhady.");
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "    public static class _{0:D3}_{1}", number, name));
+            sb.AppendLine("    {");
+            sb.AppendLine("        public static VoicePreset Preset => new VoicePreset");
+            sb.AppendLine("        {");
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "            Name = \"{0}\",", name));
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "            Number = {0},", number));
+            sb.AppendLine("            PartialRatios = new[] { " +
+                string.Join(", ", unionRatios.Select(r => r.ToString("F3", CultureInfo.InvariantCulture))) + " },");
+            sb.AppendLine("            AmplitudeEnvelope = new PartialBreakpoint[]");
+            sb.AppendLine("            {");
+            foreach (var c in captured)
+            {
+                var aligned = System.Linq.Enumerable.Range(0, unionRatios.Count)
+                    .Select(ci => bestByNoteCluster.TryGetValue((c.MidiNote, ci), out double a) ? a : 0.0);
+                string ampsText = string.Join(", ", aligned.Select(a => a.ToString("F4", CultureInfo.InvariantCulture)));
+
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                    "                new(Note: {0}, new[] {{ {1} }}), // {2}",
+                    c.MidiNote, ampsText, FormatHelmholtz(c.MidiNote)));
+            }
+            sb.AppendLine("            },");
+            sb.AppendLine("            ChiffFilterFreqHz = 800.0, // TODO: doladit poslechem");
+            sb.AppendLine("            ChiffFilterQ = 1.2,        // TODO: doladit poslechem");
+            sb.AppendLine("            ModType = ModulationType.None,");
+            sb.AppendLine("            ModSpeedHz = 0.0,");
+            sb.AppendLine("            ModDepth = 0.0");
+            sb.AppendLine("        };");
+            sb.AppendLine("    }");
+
+            return sb.ToString();
         }
 
 
@@ -466,6 +858,10 @@ namespace PS150.Analyzer
             WpfPlot1.Plot.XLabel("Frekvence (Hz)");
             WpfPlot1.Plot.YLabel("Amplituda (dBFS)");
 
+            // krok27: tyhle "kulaté" technické popisky (50/100/200 Hz...) jsou
+            // jen startovní záchytka, než se po InitializeComponent() dotáhnou
+            // comboboxy Nota/Oktáva - hned po SetupPlot() v konstruktoru je
+            // přepíše UpdateFrequencyAxisTicks() popisky podle vybrané noty.
             double[] tickPositions = new double[] {
                 Math.Log10(20), Math.Log10(50), Math.Log10(100), Math.Log10(200),
                 Math.Log10(500), Math.Log10(1000), Math.Log10(2000), Math.Log10(5000), Math.Log10(10000)
@@ -478,6 +874,37 @@ namespace PS150.Analyzer
 
             WpfPlot1.Plot.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericManual(tickPositions, tickLabels);
             WpfPlot1.Plot.Axes.SetLimits(Math.Log10(20), Math.Log10(10000), -90, 0);
+            WpfPlot1.Refresh();
+        }
+
+        // krok27: osa X grafu zůstává semilogaritmická (20 Hz - 10 kHz, stejné
+        // meze jako v SetupPlot), jen popisky už nejsou "kulatá" technická čísla
+        // (50/100/200 Hz...), ale OKTÁVY aktuálně vybraného analyzovaného tónu
+        // (pro A: 27,5 - 55 - 110 - 220 - 440 - 880 - 1760 - 3520 - 7040 Hz).
+        // Síťový brum (50/60 Hz) tím z popisků zmizí, zato je hned vidět, jak
+        // daleko je libovolný jiný brum/ústřel od oktáv zkoumaného tónu - k
+        // identifikaci cizího rušení je to užitečnější. Volá se při každé
+        // změně Nota/Oktáva (viz NoteCombo_SelectionChanged) i jednou při startu.
+        private void UpdateFrequencyAxisTicks()
+        {
+            if (WpfPlot1 == null) return; // při startu, než se XAML dotáhne
+
+            const double axisLowHz = 20.0;
+            const double axisHighHz = 10000.0;
+
+            double f = MidiNoteToFrequency(GetSelectedMidiNote());
+            while (f / 2.0 >= axisLowHz) f /= 2.0; // sjet na nejnižší oktávu ještě v rozsahu grafu
+
+            var positions = new System.Collections.Generic.List<double>();
+            var labels = new System.Collections.Generic.List<string>();
+            while (f <= axisHighHz)
+            {
+                positions.Add(Math.Log10(f));
+                labels.Add(f.ToString("0.#", CultureInfo.InvariantCulture) + " Hz");
+                f *= 2.0;
+            }
+
+            WpfPlot1.Plot.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericManual(positions.ToArray(), labels.ToArray());
             WpfPlot1.Refresh();
         }
 
@@ -530,16 +957,14 @@ namespace PS150.Analyzer
                     // Bezpečně zjišťujeme stav z naší C# proměnné (žádné WPF UI!)
                     bool wasSnapCapture = _isMeasuringSnap;
 
-                    ProcessFFT(_sampleBuffer, _maxPeak);
+                    ProcessFFT(_sampleBuffer, _maxPeak, wasSnapCapture);
                     _maxPeak = 0;
 
-                    // Pokud to byl odchyt pro SNAP, ihned zamkneme další překreslování
+                    // krok29: žádné zamrzávání - jen vrátíme tlačítko SNAP do
+                    // klidového stavu, jakmile je snímek, na který čekalo, hotový.
                     if (wasSnapCapture)
                     {
-                        _isFrozen = true;
                         _isMeasuringSnap = false;
-
-                        // Aktualizaci tlačítka pošleme bezpečně na UI vlákno
                         Dispatcher.Invoke(() => BtnSnap.Content = "📸 SNAP [Enter]");
                     }
                 }
@@ -548,7 +973,11 @@ namespace PS150.Analyzer
 
 
 
-        private void ProcessFFT(float[] samples, float peak)
+        // krok29: "isSnapCapture" = tenhle snímek vznikl kvůli stisku SNAP -
+        // graf a rozbor se teď kreslí VŽDY (viz Dispatcher.Invoke níž), tenhle
+        // příznak putuje dál jen do ApplyMagicAnalysis, aby věděla, jestli smí
+        // zapsat aktuální krok do sekvence.
+        private void ProcessFFT(float[] samples, float peak, bool isSnapCapture)
         {
             int n = samples.Length;
             double[] window = MathNet.Numerics.Window.Hann(n);
@@ -593,10 +1022,8 @@ namespace PS150.Analyzer
                 else
                     VuMeter.Foreground = new SolidColorBrush(MediaColor.FromRgb(46, 204, 113));
 
-                // 2. GRAF A KOUZLA JEN KDYŽ NEJSME ZMRAZENI
-                if (_isFrozen) return;
-
-                // Vykreslení grafu
+                // krok29: graf a rozbor se kreslí VŽDY, pořád živě - žádné
+                // zamrzávání, žádné tlačítko "Živě" (viz zrušené _isFrozen).
                 WpfPlot1.Plot.Clear();
                 var scatter = WpfPlot1.Plot.Add.Scatter(freqsLog, magnitudesDb);
                 scatter.LineWidth = 1.5f;
@@ -604,7 +1031,7 @@ namespace PS150.Analyzer
                 WpfPlot1.Refresh();
 
                 // Výpočet a výpis Kouzla
-                ApplyMagicAnalysis(freqsLog, magnitudesDb, freqsHz);
+                ApplyMagicAnalysis(freqsLog, magnitudesDb, freqsHz, isSnapCapture);
             });
         }
 
@@ -616,35 +1043,14 @@ namespace PS150.Analyzer
                 TriggerSnap();
                 e.Handled = true; // Zamezí nechtěnému klikání na jiné prvky
             }
-            // ESC = Zpět do Živého náhledu (Odmrazit)
-            else if (e.Key == System.Windows.Input.Key.Escape)
-            {
-                TriggerLive();
-                e.Handled = true;
-            }
         }
 
 
         private void TriggerSnap()
         {
-            _isFrozen = false;
             _waitForSnap = true;
             _isMeasuringSnap = true;
             BtnSnap.Content = "⏳ MĚŘÍM...";
-        }
-
-        private void TriggerLive()
-        {
-            _isFrozen = false;
-            _isMeasuringSnap = false;
-            BtnSnap.Content = "📸 SNAP [Enter]";
-            TxtMagicOutput.Text = "Živý náhled spuštěn... Stiskni [Enter] pro zachycení okamžiku.";
-        }
-
-
-        private void BtnLive_Click(object sender, RoutedEventArgs e)
-        {
-            TriggerLive();
         }
 
 

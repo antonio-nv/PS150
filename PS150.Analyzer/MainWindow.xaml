@@ -25,31 +25,64 @@
             <TextBlock Text="Okno FFT:" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold"/>
             <ComboBox x:Name="ComboFftSize" Width="190" Margin="0,0,10,0" SelectionChanged="ComboFftSize_SelectionChanged"/>
 
-            <TextBlock Text="Nota:" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold"/>
-            <ComboBox x:Name="ComboNoteName" Width="55" Margin="0,0,2,0" SelectionChanged="NoteCombo_SelectionChanged"
-                      ToolTip="Anglická konvence (C, C#, D... A, A#, B) - žádné české Cis/Es/H/B."/>
-            <ComboBox x:Name="ComboOctave" Width="48" Margin="0,0,5,0" SelectionChanged="NoteCombo_SelectionChanged"/>
-            <TextBlock x:Name="TxtHelmholtz" Text="" Foreground="#00FF66" FontFamily="Consolas" FontSize="13"
-                       VerticalAlignment="Center" Margin="0,0,10,0" ToolTip="Tradiční varhanářské/hudební označení - pro domluvu s varhaníkem."/>
-
-            <TextBlock Text="Kroků:" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold"/>
-            <ComboBox x:Name="ComboStepCount" Width="45" Margin="0,0,10,0" SelectionChanged="ComboStepCount_SelectionChanged"
-                      ToolTip="Počet předem plánovaných tónů v sekvenci. 1 = jen tenhle tón, žádná aproximace (jako doteď). 2+ = sekvence s krokem níže, má smysl pro aproximaci alikvot napříč rejstříkem."/>
-
-            <TextBlock x:Name="LblNoteStep" Text="Krok (půltóny):" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold" Visibility="Collapsed"/>
-            <TextBox x:Name="TxtNoteStep" Width="30" Margin="0,0,5,0" Text="4" TextAlignment="Center" Visibility="Collapsed"/>
-            <Button x:Name="BtnPrevNote" Content="◀" Width="28" Padding="2" Click="BtnPrevNote_Click" Margin="0,0,2,0"/>
-            <Button x:Name="BtnNextNote" Content="▶" Width="28" Padding="2" Click="BtnNextNote_Click" Margin="0,0,10,0"/>
-
             <TextBlock Text="Kouzlo:" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold"/>
-            <ComboBox x:Name="ComboMagicMode" Width="190" Margin="0,0,10,0">
+            <ComboBox x:Name="ComboMagicMode" Width="190" Margin="0,0,10,0" SelectionChanged="ComboMagicMode_SelectionChanged">
                 <ComboBoxItem Content="🎹 Varhany (Harmonické zlomky)"/>
                 <ComboBoxItem Content="🔔 Zvon (Nekonečné piky)"/>
                 <ComboBoxItem Content="🥁 Šum / Fuk (Obálka energy)" IsSelected="True"/>
             </ComboBox>
 
-            <Button x:Name="BtnSnap" Content="📸 SNAP [Enter]" Width="130" Padding="6" Click="BtnSnap_Click" Background="#2196F3" Foreground="White" FontWeight="Bold" Margin="0,0,5,0"/>
-            <Button x:Name="BtnLive" Content="▶ Živě [Esc]" Width="90" Padding="6" Click="BtnLive_Click" Background="#4CAF50" Foreground="White" FontWeight="Bold"/>
+            <!-- krok33: základní tón má smysl jen pro VARHANY a ZVON (dominanta,
+                 vůči které se počítají poměry alikvot) - ŠUM nemá výšku, celý
+                 panel se pro něj schová (viz UpdateModeVisibility). -->
+            <StackPanel x:Name="PanelNote" Orientation="Horizontal">
+                <TextBlock Text="Nota:" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold"/>
+                <ComboBox x:Name="ComboNoteName" Width="55" Margin="0,0,2,0" SelectionChanged="NoteCombo_SelectionChanged"
+                          ToolTip="Anglická konvence (C, C#, D... A, A#, B) - žádné české Cis/Es/H/B."/>
+                <ComboBox x:Name="ComboOctave" Width="48" Margin="0,0,5,0" SelectionChanged="NoteCombo_SelectionChanged"/>
+                <TextBlock x:Name="TxtHelmholtz" Text="" Foreground="#00FF66" FontFamily="Consolas" FontSize="13"
+                           VerticalAlignment="Center" Margin="0,0,10,0" ToolTip="Tradiční varhanářské/hudební označení - pro domluvu s varhaníkem."/>
+            </StackPanel>
+
+            <!-- krok33: vícebodová sekvence (aproximace přes víc tónů) má smysl
+                 jen pro VARHANY - barva píšťaly se mění s výškou. ZVON i ŠUM
+                 jsou vždycky "jedno jediné měření" (jeden úder/jeden snímek),
+                 takže se tenhle panel pro ně schová a Kroků se vynutí na 1
+                 (viz UpdateModeVisibility). -->
+            <StackPanel x:Name="PanelSequence" Orientation="Horizontal">
+                <TextBlock Text="Kroků:" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold"/>
+                <ComboBox x:Name="ComboStepCount" Width="45" Margin="0,0,10,0" SelectionChanged="ComboStepCount_SelectionChanged"
+                          ToolTip="Počet plánovaných tónů v sekvenci. 1 = jeden SNAP a Export je hned hotový (plochý preset, bez AmplitudeEnvelope). 2+ = Export aktivní až po zachycení VŠECH kroků (AmplitudeEnvelope) - každý tón zadej přímo v Nota/Oktáva, ◀/▶ přepínají krok."/>
+
+                <TextBlock Text="Krok:" Foreground="White" VerticalAlignment="Center" Margin="0,0,5,0" FontWeight="Bold"/>
+                <TextBlock x:Name="TxtSequenceStep" Text="1/1" Foreground="#00FF66" FontFamily="Consolas" FontSize="13" FontWeight="Bold"
+                           VerticalAlignment="Center" Margin="0,0,5,0"
+                           ToolTip="Který krok rozestavěné sekvence je teď vybraný - SNAP ho zachytí/přepíše. Jen zobrazení, nejde psát - přepíná se ◀/▶ (ty NEMĚNÍ Notu/Oktávu)."/>
+                <Button x:Name="BtnPrevNote" Content="◀" Width="28" Padding="2" Click="BtnPrevNote_Click" Margin="0,0,2,0"/>
+                <Button x:Name="BtnNextNote" Content="▶" Width="28" Padding="2" Click="BtnNextNote_Click" Margin="0,0,10,0"/>
+            </StackPanel>
+
+            <!-- krok33: SNAP nemá pro ŠUM význam (nic se nezapisuje do žádné
+                 sekvence/exportu) - schová se, viz UpdateModeVisibility. -->
+            <Button x:Name="BtnSnap" Content="📸 SNAP [Enter]" Width="130" Padding="6" Click="BtnSnap_Click" Background="#2196F3" Foreground="White" FontWeight="Bold"
+                    ToolTip="Zapíše aktuální živý snímek do sekvence (pokud je Kroků >= 2). Graf a rozbor běží pořád živě, SNAP jen označí tenhle okamžik k zachycení."/>
+
+            <!-- krok26/33: export presetu (VARHANY: AmplitudeEnvelope ze sekvence
+                 při Kroků >= 2, nebo plochý preset při Kroků = 1; ZVON: vždycky
+                 plochý preset s Instrument=Bell+PartialDecayRates po jediném
+                 úderu). ŠUM zatím žádný VoicePreset negeneruje - panel se pro
+                 něj schová. -->
+            <StackPanel x:Name="PanelExport" Orientation="Horizontal">
+                <TextBlock Text="  Rejstřík:" Foreground="White" VerticalAlignment="Center" Margin="10,0,5,0" FontWeight="Bold"/>
+                <TextBox x:Name="TxtRegisterNumber" Width="35" Margin="0,0,5,0" Text="1" TextAlignment="Center"
+                         ToolTip="Číslo rejstříku (Number) pro export metody."/>
+                <TextBox x:Name="TxtRegisterName" Width="110" Margin="0,0,10,0" Text="NovyRejstrik"
+                         ToolTip="Jméno rejstříku pro export metody (bez diakritiky a mezer, použije se i ve jméně třídy)."/>
+                <Button x:Name="BtnSequenceReset" Content="🔄 Nová sekvence" Width="125" Padding="4" Click="BtnSequenceReset_Click" Margin="0,0,5,0"/>
+                <Button x:Name="BtnExportSequence" Content="💾 Export metody" Width="130" Padding="4" Click="BtnExportSequence_Click"
+                        IsEnabled="False" Background="#9C27B0" Foreground="White" FontWeight="Bold"
+                        ToolTip="Poskládá PartialRatios (+ AmplitudeEnvelope/PartialDecayRates podle módu) ze zachyceného měření a vypíše hotovou metodu presetu."/>
+            </StackPanel>
         </WrapPanel>
 
         <!-- 1. GRAF -->
