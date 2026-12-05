@@ -96,15 +96,20 @@ namespace PS150.Core.Generators
 
             _phases = new double[_partialRatiosIdeal.Length];
 
-            // Zneužíváme StringBrightness pole presetu jako "neharmonicitu" (B) -
-            // obě pole u fyzikálního modelu i tady znamenají totéž: "jak moc
-            // se struna chová jako ideální struna vs. jako tuhý drát".
-            _inharmonicityCoeff = preset != null ? Math.Clamp(preset.StringBrightness, 0.0, 0.02) : 0.0003;
+            // krok116: dřív se tu "zneužívalo" VoicePreset.StringBrightness (jako
+            // neharmonicita B) a VoicePreset.ExcitationNoiseAmount (jako
+            // transientGain) - obě pole se přestěhovala do VoicePreset.Piano
+            // (patří Karplus-Strongu, ne téhle aditivní syntéze) a na přání
+            // uživatele se ta vazba u AdditiveStringVoice ruší beze náhrady -
+            // tahle třída je označená jako "provizorní" a její budoucí osud se
+            // bude řešit samostatně, zatím jede napevno na týchž výchozích
+            // hodnotách jako bezparametrický konstruktor výš.
+            _inharmonicityCoeff = 0.0003;
 
             _transientDurationSec = 0.006;
             _transientFreqHz = preset?.ChiffFilterFreqHz > 0 ? preset.ChiffFilterFreqHz : 500.0;
             double transientQ = preset?.ChiffFilterQ > 0 ? preset.ChiffFilterQ : 1.2;
-            _transientGain = preset != null ? Math.Clamp(preset.ExcitationNoiseAmount, 0.0, 1.0) : 0.30;
+            _transientGain = 0.30;
             _transientFilter.SetParams(_transientFreqHz, transientQ, sampleRate);
 
             ConfigureEnvelope();

@@ -90,12 +90,15 @@ namespace PS150.Core.Generators
 
             if (preset != null)
             {
-                _stringBrightness = Math.Clamp(preset.StringBrightness, 0.0, 0.98);
-                _stringDecaySeconds = Math.Max(0.2, preset.StringDecaySeconds);
+                // krok116: StringBrightness/StringDecaySeconds/PickPosition/
+                // ExcitationNoiseAmount/StringStiffness se přestěhovaly z
+                // VoicePreset do VoicePreset.Piano (PianoPreset) - viz 02_WaveType.cs.
+                _stringBrightness = Math.Clamp(preset.Piano.StringBrightness, 0.0, 0.98);
+                _stringDecaySeconds = Math.Max(0.2, preset.Piano.StringDecaySeconds);
                 _detuneCents = preset.ModDepth;
-                _pickPosition = Math.Clamp(preset.PickPosition, 0.02, 0.5);
-                _excitationNoiseAmount = Math.Clamp(preset.ExcitationNoiseAmount, 0.0, 1.0);
-                _stringStiffness = Math.Clamp(preset.StringStiffness, 0.0, 0.95);
+                _pickPosition = Math.Clamp(preset.Piano.PickPosition, 0.02, 0.5);
+                _excitationNoiseAmount = Math.Clamp(preset.Piano.ExcitationNoiseAmount, 0.0, 1.0);
+                _stringStiffness = Math.Clamp(preset.Piano.StringStiffness, 0.0, 0.95);
 
                 double hammerFreq = preset.ChiffFilterFreqHz > 0 ? preset.ChiffFilterFreqHz : 450.0;
                 double hammerQ = preset.ChiffFilterQ > 0 ? preset.ChiffFilterQ : 1.2;

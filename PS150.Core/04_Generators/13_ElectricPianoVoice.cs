@@ -127,7 +127,9 @@ namespace PS150.Core.Generators
             }
 
             _phases = new double[_partialRatios.Length];
-            _barkAmplitude = preset != null ? Math.Clamp(preset.PickupBarkAmount, 0.0, 1.0) : 0.35;
+            // krok116: PickupBarkAmount se přestěhoval z VoicePreset do
+            // VoicePreset.ElectricPiano (ElectricPianoPreset) - viz 02_WaveType.cs.
+            _barkAmplitude = preset != null ? Math.Clamp(preset.ElectricPiano.PickupBarkAmount, 0.0, 1.0) : 0.35;
 
             ConfigureEnvelope();
         }

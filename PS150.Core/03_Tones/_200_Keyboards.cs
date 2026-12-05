@@ -8,6 +8,12 @@ namespace PS150.Core.Tones
     // všechny klávesové nástroje na fyzikálním modelu struny (Karplus-Strong)
     // pohromadě v jednom souboru, protože sdílí stejný engine (PianoVoice/
     // CembaloVoice, viz KarplusStrongString.cs).
+    //
+    // krok116: StringDecaySeconds/StringBrightness/PickPosition/
+    // ExcitationNoiseAmount/StringStiffness se přestěhovaly z plochých polí
+    // VoicePreset do VoicePreset.Piano (nový typ PianoPreset, viz 02_WaveType.cs) -
+    // "úklid" na přání uživatele, co se těchhle (Karplus-Strong) presetů
+    // netýká věcně, jen mění, KAM se zapisují.
 
     /// <summary>
     /// Ušlechtilé koncertní křídlo Petrof.
@@ -22,10 +28,13 @@ namespace PS150.Core.Tones
             Number = 200,
             Instrument = InstrumentType.Piano,
             Temperament = Temperament.Equal,
-            StringDecaySeconds = 9.0,  // Dlouhý ušlechtilý dozvuk
-            StringBrightness = 0.82,   // Plný, ne příliš jasný tón  bylo 0.52
-            PickPosition = 0.3,           // Měkký úder plstěného kladívka blíž středu struny   bylo 0.15
-            ExcitationNoiseAmount = 0.20,  // Trocha texturního šumu k dechu úderu
+            Piano = new PianoPreset
+            {
+                StringDecaySeconds = 9.0,  // Dlouhý ušlechtilý dozvuk
+                StringBrightness = 0.82,   // Plný, ne příliš jasný tón  bylo 0.52
+                PickPosition = 0.3,           // Měkký úder plstěného kladívka blíž středu struny   bylo 0.15
+                ExcitationNoiseAmount = 0.20,  // Trocha texturního šumu k dechu úderu
+            },
 
             // Parametry filtru pro úder kladívka a rozladění strun
             ChiffFilterFreqHz = 450.0, // Měkké plstěné kladívko
@@ -45,10 +54,13 @@ namespace PS150.Core.Tones
             Number = 201,
             Instrument = InstrumentType.Piano,
             Temperament = Temperament.QuarterCommaMeantone,
-            StringDecaySeconds = 4.5,  // Kratší, "elektrický" dozvuk
-            StringBrightness = 0.40,   // Jasnější, ostřejší tón
-            PickPosition = 0.10,
-            ExcitationNoiseAmount = 0.10,
+            Piano = new PianoPreset
+            {
+                StringDecaySeconds = 4.5,  // Kratší, "elektrický" dozvuk
+                StringBrightness = 0.40,   // Jasnější, ostřejší tón
+                PickPosition = 0.10,
+                ExcitationNoiseAmount = 0.10,
+            },
 
             ChiffFilterFreqHz = 1200.0,
             ChiffFilterQ = 1.0,
@@ -77,15 +89,18 @@ namespace PS150.Core.Tones
             Number = 202,
             Instrument = InstrumentType.Piano,
             Temperament = Temperament.QuarterCommaMeantone,
-            StringDecaySeconds = 6.0,
-            StringBrightness = 0.35,   // Nízké tlumení = drsnější, "rozstřesenější" tón
-            PickPosition = 0.06,           // Blízko kraje - drsný, "cinkavý" opotřebovaný tón
-            ExcitationNoiseAmount = 0.35,  // Hodně texturního šumu - opotřebovaná plsť/struny
+            Piano = new PianoPreset
+            {
+                StringDecaySeconds = 6.0,
+                StringBrightness = 0.35,   // Nízké tlumení = drsnější, "rozstřesenější" tón
+                PickPosition = 0.06,           // Blízko kraje - drsný, "cinkavý" opotřebovaný tón
+                ExcitationNoiseAmount = 0.35,  // Hodně texturního šumu - opotřebovaná plsť/struny
+                StringStiffness = 0.55      // krok108 - viz komentář u třídy výš
+            },
 
             ChiffFilterFreqHz = 2200.0, // Opotřebovaná tvrdá plsť až na dřevo
             ChiffFilterQ = 4.5,         // Silná inharmonicita rozladěných strun
-            ModDepth = 30.0,            // Extrémní rozladění chóru strun (v CENTECH) pro rozstřesený saloonový tón
-            StringStiffness = 0.55      // krok108 - viz komentář u třídy výš
+            ModDepth = 30.0            // Extrémní rozladění chóru strun (v CENTECH) pro rozstřesený saloonový tón
         };
     }
 
@@ -112,10 +127,13 @@ namespace PS150.Core.Tones
             Name = "Cembalo (Randall & Hopkirk)",
             Instrument = InstrumentType.Cembalo,
 
-            StringDecaySeconds = 3.5,  // Rychlejší dozvuk než klavír
-            StringBrightness = 0.30,   // Jasnější, "kovovější" tón brnkané struny
-            PickPosition = 0.09,           // Blízko kraje - typické pro brnknutí brčkem
-            ExcitationNoiseAmount = 0.10,  // Brnknutí je "čistší" než úder plsti
+            Piano = new PianoPreset
+            {
+                StringDecaySeconds = 3.5,  // Rychlejší dozvuk než klavír
+                StringBrightness = 0.30,   // Jasnější, "kovovější" tón brnkané struny
+                PickPosition = 0.09,           // Blízko kraje - typické pro brnknutí brčkem
+                ExcitationNoiseAmount = 0.10,  // Brnknutí je "čistší" než úder plsti
+            },
 
             ChiffFilterFreqHz = 3800.0, // Ostré brnknutí brčkem (plectrum)
             ChiffFilterQ = 2.0

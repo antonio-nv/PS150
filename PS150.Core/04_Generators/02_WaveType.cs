@@ -80,8 +80,14 @@
         // krok17b: preset o bance nic neví. Dvojici (banka, číslo) tvoří klíč v registru ToneEngine:
         // syntetické presety jdou do banky 001, samplované banky se zapisují pod svým číslem (RegisterSf2Bank).
 
-        // krok17: preset ze SF2 banky (jen u InstrumentType.Sample) a zda ho ovládá sustain pedál (klavíry).
-        public PS150.Core.Sampler.Sf2Preset? Sf2Preset { get; set; }
+        // krok116: Sf2Preset se přestěhoval do SamplePreset (viz Sample níž) -
+        // byl to jediný údaj tohohle presetu, co dává smysl jen pro
+        // InstrumentType.Sample, tak ať VoicePreset nenese cizí datový typ
+        // (PS150.Core.Sampler.Sf2Preset) přímo ve svých polích. SustainPedal
+        // ZŮSTÁVÁ tady beze změny - čte ho ToneEngine.NoteOn napříč
+        // InstrumentType.Piano i InstrumentType.Sample (živé klavíry ze SF2
+        // bank, viz RegisterSf2Bank), je to průřezový příznak, ne čistě
+        // klavírní/vzorková záležitost.
         public bool SustainPedal { get; set; } = false;
 
         // Který nástroj/engine preset používá.
@@ -173,10 +179,32 @@
         // nástrojů. ---
         public DrumParameter[] DrumParameters { get; set; } = null;
 
-        // --- Parametry pro Instrument == Piano/Cembalo (fyzikální model struny,
-        // Karplus-Strong - viz KarplusStrongString.cs). Organ/Bell tato pole
-        // nepoužívají. ---
+        // krok116: pole pro Piano/Cembalo (StringDecaySeconds/StringBrightness/
+        // PickPosition/ExcitationNoiseAmount/StringStiffness), pro ElectricPiano
+        // (PickupBarkAmount) a pro Sample/SF2 (Sf2Preset) se odsud přestěhovala
+        // do samostatných typů níž (PianoPreset/ElectricPianoPreset/SamplePreset) -
+        // uživatel to označil jako "smetí", které se netýká varhan/zvonů (ty
+        // zůstávají postavené na PartialRatios/PartialAmplitudes/PartialDecayRates
+        // + ModType AM/FM výš). Piano/Cembalo samotné se zatím NEMAŽE, jen se
+        // přesunulo do vlastního pole - viz Piano níž.
+        public PianoPreset Piano { get; set; } = new PianoPreset();
 
+        // krok116: viz komentář u Piano výš - stejný důvod přesunu.
+        public ElectricPianoPreset ElectricPiano { get; set; } = new ElectricPianoPreset();
+
+        // krok116: viz komentář u Piano výš - Sf2Preset (bývalé pole přímo tady)
+        // se přestěhovalo sem, SustainPedal zůstal na VoicePreset (viz výš).
+        public SamplePreset Sample { get; set; } = new SamplePreset();
+    }
+
+    /// <summary>
+    /// krok116: parametry fyzikálního modelu struny (Karplus-Strong - viz
+    /// KarplusStrongString.cs), čtou PianoVoice i CembaloVoice (CembaloVoice
+    /// záměrně ignoruje StringStiffness - viz komentář u CembaloVoice.cs).
+    /// Organ/Bell/ElectricPiano tenhle typ vůbec nepoužívají.
+    /// </summary>
+    public class PianoPreset
+    {
         // Za kolik sekund doznívá ZÁKLADNÍ tón o -60 dB. Vyšší harmonické
         // doznívají samy rychleji, netřeba nastavovat zvlášť.
         public double StringDecaySeconds { get; set; } = 8.0;
@@ -204,16 +232,30 @@
         // nepotřebuje řešit) a používá vlastní malou pevnou konstantu - viz
         // CembaloVoice.cs.
         public double StringStiffness { get; set; } = 0.35;
+    }
 
-        // --- Parametr pro Instrument == ElectricPiano (viz
-        // 13_ElectricPianoVoice.cs). Ostatní nástroje ho ignorují. ---
-
+    /// <summary>
+    /// krok116: parametr fyzikálního modelu elektrického piana (Rhodes/
+    /// Wurlitzer-like, tine/jazýček - viz 13_ElectricPianoVoice.cs). Ostatní
+    /// nástroje ho ignorují.
+    /// </summary>
+    public class ElectricPianoPreset
+    {
         // krok107: 0.0-1.0: síla nelinearity snímače ("bark") - u Rhodese
         // napětí indukované do pickupu závisí nelineárně na vzdálenosti
         // kmitajícího hrotu (tine) od pólu snímače, což při silném úhozu dá
         // charakteristický, rychle odeznívající "bark" o oktávu výš. 0 =
         // vypnuto (čistý modální tón bez snímačové nelinearity).
         public double PickupBarkAmount { get; set; } = 0.35;
+    }
+
+    /// <summary>
+    /// krok116: preset ze SF2 banky (jen u InstrumentType.Sample) - viz
+    /// SampleVoice.cs a ToneEngine.RegisterSf2Bank/CreateVoice.
+    /// </summary>
+    public class SamplePreset
+    {
+        public PS150.Core.Sampler.Sf2Preset? Sf2Preset { get; set; } = null;
     }
 
     public enum ModulationType
