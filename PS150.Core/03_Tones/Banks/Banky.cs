@@ -48,14 +48,15 @@
     /// externí zařízení Windows, ne vlastní engine - jen JEDEN handle smí být
     /// otevřený najednou (viz GsWavetableHandle), a nejde ho měřit/EQ'ovat
     /// (žádný ISampleProvider, zvuk jde mimo mixpult rovnou do Windows audia).
-    /// Když je banka 2 právě aktivní naživo, nejde zároveň přehrát soubor .mid
-    /// taky s bankou 2 (a naopak) - GsWavetableHandle to hlídá a hlásí
-    /// srozumitelnou chybou, místo aby to spadlo.
+    /// krok114oprava2: na bance 2 tedy může hrát najednou jen JEDNA strana
+    /// (živě, NEBO soubor) - ale místo odmítnutí s chybovou hláškou se handle
+    /// mezi nimi teď TICHE PŘEHAZUJE: kdo si o ni řekne POSLEDNÍ, ten ji
+    /// dostane, a ta druhá strana se sama potichu ztiší, žádná hláška, žádný pád.
     /// </summary>
     public static class _002_GeneralMIDI
     {
         public const int Number = 2;
-        public static readonly BankInfo Info = new BankInfo(Number, "WinGM", BankKind.SoundFont, "General MIDI přes Windows \"Microsoft GS Wavetable Synth\" - mimo mixpult (bez EQ/měření), jen jeden handle najednou (živě NEBO v souboru, nikdy obojí).");
+        public static readonly BankInfo Info = new BankInfo(Number, "WinGM", BankKind.SoundFont, "General MIDI přes Windows \"Microsoft GS Wavetable Synth\" - mimo mixpult (bez EQ/měření); hraje vždy jen jedna strana (živě, nebo soubor) najednou, druhá se při souběhu tiše ztiší.");
     }
 
     /// <summary>Banka 3 - MuseScore_General (SF2). Bank/program podle B000-B128 z dokumentace banky; přehrávač SF2 bude až v dalším kroku.</summary>

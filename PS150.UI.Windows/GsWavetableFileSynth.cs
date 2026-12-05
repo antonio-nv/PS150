@@ -1,5 +1,4 @@
-﻿using Melanchall.DryWetMidi.Core;
-using Melanchall.DryWetMidi.Multimedia;   // OutputDevice
+﻿﻿using Melanchall.DryWetMidi.Core;
 using PS150.Core.Sampler;   // IMidiOut
 
 namespace PS150.UI.Windows
@@ -25,18 +24,33 @@ namespace PS150.UI.Windows
     /// to řeší tak, že engine bez ISampleProvider prostě vynechá ze sčítání
     /// (viz "sources.Add" v PlayAsync) - žádná výjimka, jen tichá absence
     /// EQ/VU metru pro tuhle banku.
+    ///
+    /// krok114oprava2: GsWavetableHandle teď místo odmítnutí druhého zájemce
+    /// (živé GsWavetableLiveSynth) handle TICHE PŘEHODÍ - tahle třída proto
+    /// může kdykoliv dostat Evict() (viz níž), což znamená "handle teď patří
+    /// živému hraní, přestaň posílat MIDI eventy, hraj dál potichu" - BEZ
+    /// pádu, BEZ hlášky. Soubor jako takový klidně hraje dál (bicí/jiné kanály
+    /// nejsou dotčené), jen tahle jedna banka zmlkne, dokud ji nikdo zpátky
+    /// nevyžádá (nový GsWavetableFileSynth, typicky při dalším spuštění souboru).
+    ///
+    /// krok114oprava3: tahle třída už NEDRŽÍ vlastní odkaz na OutputDevice -
+    /// SendEvent jde výhradně přes GsWavetableHandle.Send (zamčené, ověří si
+    /// aktuální vlastnictví samo), aby se nemohlo stát, že tenhle engine a
+    /// zároveň GsWavetableLiveSynth zapisují na stejné nativní zařízení ze
+    /// dvou vláken bez synchronizace (skutečná příčina tvrdého pádu appky
+    /// beze stopy v logu - nativní pád v DryWetMidi/winmm.dll, "pastička" na
+    /// spravované výjimky na něj nemá dosah).
     /// </summary>
     public sealed class GsWavetableFileSynth : IMidiOut
     {
         public string Description { get; } = "Microsoft GS Wavetable Synth (Windows GM)";
 
-        private readonly OutputDevice _device;
         private readonly object _owner;
+        private bool _evicted;
         private bool _disposed;
 
-        private GsWavetableFileSynth(OutputDevice device, object owner)
+        private GsWavetableFileSynth(object owner)
         {
-            _device = device;
             _owner = owner;
         }
 
@@ -44,18 +58,31 @@ namespace PS150.UI.Windows
         /// owner = typicky instance volajícího GmPianoMidiPlayer - STEJNÝ owner
         /// pro tónový i bicí subengine (obojí může být banka 2 najednou), ať
         /// oba sdílejí tentýž handle místo soupeření o něj - viz GsWavetableHandle.
-        /// Null (+ popis chyby), když handle drží jiný vlastník (typicky živé
-        /// GsWavetableLiveSynth) nebo zařízení na PC vůbec není.
+        /// Null (+ popis chyby) jen když zařízení na PC vůbec není - obsazenost
+        /// druhým vlastníkem se od kroku114oprava2 neřeší odmítnutím (viz Evict).
         /// </summary>
         public static GsWavetableFileSynth? TryCreate(object owner, out string? error)
         {
-            if (!GsWavetableHandle.TryAcquire(owner, out var device, out error) || device == null)
+            GsWavetableFileSynth? self = new GsWavetableFileSynth(owner);
+            if (!GsWavetableHandle.TryAcquire(owner, () => self.Evict(), out error))
                 return null;
 
-            return new GsWavetableFileSynth(device, owner);
+            return self;
         }
 
-        public void SendEvent(MidiEvent midiEvent) => _device.SendEvent(midiEvent);
+        /// <summary>
+        /// krok114oprava2: handle nám "zdvořile" přebral jiný vlastník (živé
+        /// GsWavetableLiveSynth) - od teď jen tiše přestaneme posílat (viz
+        /// SendEvent níž, krok114oprava3: Send() by to ostatně ověřil i sám,
+        /// tohle je jen rychlá zkratka bez zbytečného volání pod zámkem).
+        /// </summary>
+        private void Evict() => _evicted = true;
+
+        public void SendEvent(MidiEvent midiEvent)
+        {
+            if (_evicted || _disposed) return;
+            GsWavetableHandle.Send(_owner, midiEvent);
+        }
 
         public void Dispose()
         {
