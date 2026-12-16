@@ -2525,24 +2525,24 @@ namespace PS150.UI.Windows
 
         private const string FaderBoxTicks = "-∞      -40     -20     -10     0    +10";
 
-        // krok94: sloupce NEJSOU už všechny stejně široké (4 znaky) - Pan a HPF
-        // reálně nikdy nepotřebují víc než 3 znaky (Pan ±99, HPF 0-500 bez
-        // znaménka), takže se zúžily na 3, a ušetřené 2 znaky dostal E.Fr (6 místo
-        // 4), aby se do něj vešlo "20.00k" celé i se znakem k. Součet pořád dává
-        // stejnou celkovou šířku jako dřív (Gain4+Pan3+Gate4+Comp4+HPF3+E.Ga4+
-        // E.Q4+E.Fr6 = 32, stejně jako dřív 8×4), takže se řádek s hodnotami
-        // (krok88-93) ani řádek s rámečkem nepřelije přes 121 znaků mřížky - to
-        // bylo MIMOCHODEM přesně to, proč v kroku 93 uřízlo "k" u E.Fr (celý
-        // řádek s hodnotami byl o 2 znaky širší, než kolik mřížka má sloupců).
-        private const string FieldsBoxTop = "┌────┬───┬────┬────┬───┬────┬────┬──────┐";
-        private const string FieldsBoxBottom = "└────┴───┴────┴────┴───┴────┴────┴──────┘";
+        // krok107 (na uživatelovo přání): všech 8 sloupců má teď STEJNOU šířku
+        // (4 znaky), kvůli jednotnému vzhledu - viz RenderMixerStrip. Výjimka je
+        // poslední pole E.Fr: jeho hodnota (0,02-20,00) může být 4 nebo 5 znaků
+        // dlouhá a ještě k ní patří jednotka "k", takže se u vyšších kmitočtů
+        // (10,00 a víc) o 1-2 znaky "přelije" za pravý okraj rámečku - to je
+        // záměr (viz komentář u RenderMixerStrip), ne chyba. Součet šířek zůstává
+        // 8×4=32 jako dřív, takže celková délka rámečku (41 znaků) je nezměněná
+        // a řádek s hodnotami se (až na ten úmyslný přesah u E.Fr) pořád vejde
+        // přesně do 121 znaků mřížky.
+        private const string FieldsBoxTop = "┌────┬────┬────┬────┬────┬────┬────┬────┐";
+        private const string FieldsBoxBottom = "└────┴────┴────┴────┴────┴────┴────┴────┘";
 
         // krok94: úvodní mezera navíc (před "Gain") - řádek s hodnotami má před
         // prvním polem ještě jeden ručně zapsaný znak "│" (viz RenderWidgetPreview),
         // který tenhle popiskový řádek dřív neměl, takže byly popisky posunuté
         // o jeden sloupec DOLEVA oproti skutečným hodnotám pod nimi. Ta úvodní
         // mezera je přesně ten chybějící sloupec.
-        private const string FieldsBoxLabels = " Gain Pan Gate Comp HPF E.Ga E.Q  E.Fr   ";
+        private const string FieldsBoxLabels = " Gain Pan  Gate Comp HPF  E.Ga E.Q  E.Fr ";
 
         /// <summary>
         /// krok79/80: 32 pásem, zobrazená po osmi (viz RenderEqBands) - 1 prázdný řádek +
@@ -2953,20 +2953,32 @@ namespace PS150.UI.Windows
             _grid.Write("│");
             for (int i = 0; i < 8; i++)
             {
-                // krok93/94: E.Fr (poslední pole) je v kHz (viz Parameter výš), takže
-                // FormatValue() už sama vrací "1,50" apod. - jen je potřeba připsat
-                // jednotku ("k"). Je taky jediné široké 6 znaků (místo 4), aby se do
-                // něj vešlo "20.00k" celé i se znakem k. Pan a HPF naopak nikdy
-                // nepotřebují víc než 3 znaky (Pan ±99, HPF 0-500 bez znaménka), takže
-                // jsou užší - viz FieldsBoxTop/FieldsBoxBottom/FieldsBoxLabels výš,
-                // kde mají odpovídajícím způsobem užší/širší rámeček. Součet širek
-                // (4+3+4+4+3+4+4+6=32) je STEJNÝ jako dřív (8×4=32), takže se řádek
-                // s hodnotami pořád vejde přesně do 121 znaků mřížky.
-                int width = i switch { 1 or 4 => 3, 7 => 6, _ => 4 };
-                string valueText = i == 7
-                    ? fields[i].Parameter.FormatValue() + fields[i].Parameter.Unit
-                    : fields[i].Parameter.FormatValue();
-                DrawTinyField(fields[i], width, valueText);
+                // krok107: všech 8 polí se teď kreslí se STEJNOU nominální šířkou
+                // (4 znaky) - viz FieldsBoxTop/FieldsBoxBottom/FieldsBoxLabels výš.
+                // Jediná výjimka je E.Fr (i==7): jeho číselná hodnota (0,02-20,00)
+                // má 4 nebo 5 znaků a ještě potřebuje připsat jednotku "k" - kdyby
+                // se to vynutilo do 4 znaků jako ostatní pole, DrawTinyField by
+                // (protože je text delší než šířka) ořízl ZLEVA a uřízl by tak
+                // začátek čísla (přesně tahle chyba byla v kroku 93). Proto se tu
+                // číslo kreslí na svou SKUTEČNOU šířku (nikdy se neořízne) a
+                // jednotka "k" se připisuje zvlášť, bez šířky - u hodnot pod 10k
+                // (číslo má přesně 4 znaky) tak přesáhne pravý okraj rámečku jen
+                // o ten jeden znak "k", u hodnot 10,00 a výš (číslo má 5 znaků) o
+                // dva znaky - v obou případech jde o poslední pole v řádku, takže
+                // to nijak neposune nic dalšího, jen prodlouží tenhle jeden řádek
+                // o těch 1-2 znaky nad 121 - což je podle zadání v pořádku.
+                if (i == 7)
+                {
+                    string numeric = fields[i].Parameter.FormatValue();
+                    DrawTinyField(fields[i], numeric.Length, numeric);
+                    _grid.BackgroundColor = ConsoleColor.Black;
+                    _grid.ForegroundColor = ConsoleColor.White;
+                    _grid.Write(fields[i].Parameter.Unit);
+                }
+                else
+                {
+                    DrawTinyField(fields[i], 4, fields[i].Parameter.FormatValue());
+                }
                 _grid.BackgroundColor = ConsoleColor.Black;
                 _grid.ForegroundColor = ConsoleColor.DarkGray;
                 _grid.Write("│");

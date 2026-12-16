@@ -134,7 +134,8 @@ namespace PS150.Core
             string ext = Path.GetExtension(path).ToLowerInvariant();
             return ext == ".mp3" || ext == ".wav" || ext == ".flac" || ext == ".mid" || ext == ".midi" || ext == ".kar"
                 || ext == ".avi" || ext == ".mp4" || ext == ".mkv" || ext == ".wmv"
-                || ext == ".mov" || ext == ".flv" || ext == ".webm" || ext == ".m4v"; // <--- Doplněny chybějící video formáty
+                || ext == ".mov" || ext == ".flv" || ext == ".webm" || ext == ".m4v"
+                || ext == ".mpg" || ext == ".mpeg" || ext == ".rm"; // krok108: doplněny .mpg/.mpeg/.rm
         }
     }
 
@@ -151,7 +152,8 @@ namespace PS150.Core
     {
         private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
         {
-            ".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm", ".m4v"
+            ".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm", ".m4v",
+            ".mpg", ".mpeg", ".rm" // krok108: doplněny .mpg/.mpeg/.rm
         };
 
         public static bool IsVideo(string filePath) =>
