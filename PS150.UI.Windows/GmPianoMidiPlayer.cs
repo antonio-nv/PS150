@@ -24,16 +24,14 @@ namespace PS150.UI.Windows
     /// každý SVOU nezávisle vybranou banku, viz AvailablePlaybackBanks/
     /// AvailableDrumBanks, spojené přes DualEngineMidiOut.
     ///
-    /// krok102 zrušil, krok114 VRÁTIL ZPÁTKY vestavěný Windows syntezátor
-    /// "Microsoft GS Wavetable Synth" (GM, banka _002_GeneralMIDI) - na
-    /// výslovné přání uživatele, VEDLE Sf2 banky MuseScore_General (_003), ne
-    /// místo ní. Důvody tehdejšího zrušení pořád platí a nijak nezmizely -
-    /// jeden sdílený handle najednou (viz GsWavetableHandle, historický
-    /// krok64) a žádné EQ/měření (externí OS zařízení, zvuk jde mimo mixpult,
-    /// viz GsWavetableFileSynth) - jen se teď s nimi počítá jako s
-    /// akceptovaným omezením místo důvodu k úplnému smazání. Když se
-    /// nepodaří vytvořit žádný engine (ani tenhle), přehrávání souboru
-    /// rovnou selže (PlaybackFailed).
+    /// krok102: dřívější záloha na vestavěný Windows syntezátor "Microsoft GS
+    /// Wavetable Synth" (GM, banka _002_GeneralMIDI, celá cesta GsWavetableOut/
+    /// SharedGmOutput) byla na výslovné přání uživatele ZRUŠENA - vyžadovala
+    /// příliš mnoho výjimek pro provoz (sdílené spojení kvůli omezení "jen
+    /// jeden handle najednou", viz historický krok64) a jako externí OS
+    /// zařízení by šla měřit/mixovat jedině přes WASAPI loopback. Když se
+    /// nepodaří vytvořit žádný z vlastních enginů, přehrávání souboru teď
+    /// rovnou selže (PlaybackFailed), místo tichého skoku na Windows.
     ///
     /// DŮLEŽITÉ: Tahle třída je záměrně úplně oddělená od PS150.Core
     /// (ToneEngine / InputManager / AudioEngine). Core zůstává nedotčený a dál
@@ -87,15 +85,11 @@ namespace PS150.UI.Windows
         // viz SyntheticMidiSynth. Na rozdíl od ostatních bank výš je tahle jen
         // TÓNOVÁ (žádné "univerzální GM" bicí uvnitř), proto je jen tady,
         // ne v AvailableDrumBanks níž.
-        // krok114: _002_GeneralMIDI (GM, Microsoft GS Wavetable Synth) VRÁCENA
-        // ZPÁTKY - na výslovné přání uživatele, VEDLE _003_MuseScore_General
-        // (Sf2), ne místo ní. Stejné technické omezení jako před kroku102 (jen
-        // jeden handle najednou, žádné EQ/měření, viz GsWavetableFileSynth/
-        // GsWavetableHandle) pořád platí - jen se s ním teď počítá, místo aby
-        // kvůli němu byla banka pryč úplně.
+        // krok102: _002_GeneralMIDI (GM, Microsoft GS Wavetable Synth) ODEBRÁNA
+        // na výslovné přání uživatele - banka i celá záložní cesta na Windows
+        // syntezátor (GsWavetableOut/SharedGmOutput) byly smazané, viz PlayAsync.
         public static readonly int[] AvailablePlaybackBanks =
         {
-            PS150.Core.Banks._002_GeneralMIDI.Number,
             PS150.Core.Banks._003_MuseScore_General.Number,
             PS150.Core.Banks._008_SoundBlaster.Number,
             PS150.Core.Banks._001_SyntetickeZvuky.Number,
@@ -105,10 +99,9 @@ namespace PS150.UI.Windows
         // krok41: + _009_SynteticBici - vlastní bicí syntéza
         // (ToneEngine.DrumRegister), jen BICÍ (žádné tóny), proto je jen tady,
         // ne v AvailablePlaybackBanks výš.
-        // krok114: _002_GeneralMIDI vrácena zpátky - viz komentář výš.
+        // krok102: _002_GeneralMIDI (GM) odebrána - viz komentář výš.
         public static readonly int[] AvailableDrumBanks =
         {
-            PS150.Core.Banks._002_GeneralMIDI.Number,
             PS150.Core.Banks._003_MuseScore_General.Number,
             PS150.Core.Banks._008_SoundBlaster.Number,
             PS150.Core.Banks._009_SynteticBici.Number,
@@ -150,23 +143,9 @@ namespace PS150.UI.Windows
         /// zvukový výstup (ISampleProvider) jen SUROVINA pro jeden sdílený
         /// mixpult+ekvalizér+výstup, který sestavuje PlayAsync (viz
         /// _stereoChannelStrip/_waveOut níž).
-        /// krok114: _002_GeneralMIDI je výjimka - GsWavetableFileSynth NEMÁ
-        /// ISampleProvider (zvuk jde mimo mixpult rovnou do Windows, viz tamní
-        /// komentář), takže PlayAsync ho ze sčítání (sources.Add) sám tiše
-        /// vynechá - žádné EQ/VU pro tuhle banku, ale přehraje se. Owner pro
-        /// GsWavetableHandle je "this" (instance GmPianoMidiPlayer) - stejný
-        /// pro tónový i bicí subengine, ať si klidně oba sáhnou na bance 2
-        /// najednou beze sporu o handle (viz GsWavetableHandle).
         /// </summary>
         private IMidiOut? CreateBankEngine(int bankNumber, bool isDrumEngine, int melodicRegister, int drumRegister)
         {
-            if (bankNumber == PS150.Core.Banks._002_GeneralMIDI.Number)
-            {
-                var engine = GsWavetableFileSynth.TryCreate(this, out var gmError);
-                if (engine == null && gmError != null)
-                    System.Diagnostics.Debug.WriteLine($"[GmPianoMidiPlayer] Windows GM: {gmError}");
-                return engine;
-            }
             if (bankNumber == PS150.Core.Banks._008_SoundBlaster.Number)
             {
                 if (!System.IO.File.Exists(OplGenMidiPath)) return null;
@@ -321,7 +300,9 @@ namespace PS150.UI.Windows
         // zrovna, když nota ještě zní: NoteOff pak musí jít na TU SAMOU
         // (posunutou) notu jako NoteOn, jinak by nota zůstala viset.
         // Používá se jen z přehrávacího vlákna.
-        private readonly Dictionary<(int Channel, int Note), int> _sentNotes = new();
+        // krok109: hodnota teď NESE i velocity (dřív jen sentNote) - potřebuje
+        // ji SetTuning výš, když musí "přeladit" už znějící noty (viz tam).
+        private readonly Dictionary<(int Channel, int Note), (int SentNote, SevenBitNumber Velocity)> _sentNotes = new();
 
         // ------------------------------------------------------------------
         // NOVÉ: AJI (adaptivní čisté ladění, klávesa a ve FileBrowserWindow).
@@ -633,14 +614,68 @@ namespace PS150.UI.Windows
 
         /// <summary>
         /// Nastaví ladění a hned ho promítne do pitch bendu všech kanálů.
-        /// Noty, které už znějí, si nechají původní číslo noty (jen se jim
-        /// plynule změní jemné doladění), nové noty už vzniknou s novým
-        /// laděním. Lze volat kdykoliv, i když nic nehraje.
+        ///
+        /// krok109: PŮVODNĚ (viz stará verze komentáře) si noty, které už
+        /// znějí, nechávaly původní číslo noty a jen se jim plynule měnilo
+        /// jemné doladění (RemainderCents) pitch bendem. Jenže RemainderCents
+        /// je vždy v rozsahu -50..+50 centů a při každé druhé čtvrttónové
+        /// změně (0 -> 0,5 -> 1,0 -> 1,5 ...) se CELÝ půltón (WholeSemitones)
+        /// posune o 1 - a zbytek se tomu přizpůsobí tak, aby součet
+        /// (WholeSemitones*100 + RemainderCents) dal pořád správný výsledek
+        /// pro NOVĚ spuštěné noty. Pro notu, která už zní (její číslo zůstává
+        /// staré), ale tahle "kompenzace" v bendu bez odpovídající změny čísla
+        /// noty znamenala slyšitelný skok - právě tohle byl hlášený jev u .mid
+        /// souborů (v poli to počítá správně po čtvrttónech, poslechově to
+        /// škubalo o půltón nahoru/dolů).
+        ///
+        /// Oprava: když se CELÝ půltón posunu (WholeSemitones) změní, všechny
+        /// právě znějící noty (viz _sentNotes) se rovnou "přeladí" - NoteOff
+        /// na starém čísle a hned NoteOn na novém, se stejnou velocity. Díky
+        /// tomu zní pořád na správné výšce a žádná kompenzace zbytkem v bendu
+        /// není potřeba. Nezmění-li se WholeSemitones (jen zbytek v centech),
+        /// nic se nepřehrává znovu - jen se pošle nový pitch bend jako dřív.
+        /// Lze volat kdykoliv, i když nic nehraje.
         /// </summary>
         public void SetTuning(PS150.Core.PlayerTuning tuning)
         {
-            _tuning = tuning ?? PS150.Core.PlayerTuning.Off;
+            var newTuning = tuning ?? PS150.Core.PlayerTuning.Off;
+            int oldWholeSemitones = _tuning.WholeSemitones;
+            int newWholeSemitones = newTuning.WholeSemitones;
+
+            _tuning = newTuning;
             SendTuningBendToAllChannels();
+
+            if (newWholeSemitones == oldWholeSemitones) return;
+
+            var device = _outputDevice;
+            if (device == null) return;
+
+            foreach (var key in _sentNotes.Keys.ToArray())
+            {
+                var (channel, origNote) = key;
+                var (oldSentNote, velocity) = _sentNotes[key];
+                int newSentNote = origNote + newWholeSemitones;
+
+                if (newSentNote == oldSentNote) continue;
+
+                device.SendEvent(new NoteOffEvent((SevenBitNumber)oldSentNote, (SevenBitNumber)0)
+                {
+                    Channel = (FourBitNumber)channel
+                });
+
+                if (newSentNote < 0 || newSentNote > 127)
+                {
+                    // Mimo rozsah MIDI not při novém ladění - notu necháme utichlou.
+                    _sentNotes.Remove(key);
+                    continue;
+                }
+
+                device.SendEvent(new NoteOnEvent((SevenBitNumber)newSentNote, velocity)
+                {
+                    Channel = (FourBitNumber)channel
+                });
+                _sentNotes[key] = (newSentNote, velocity);
+            }
         }
 
         /// <summary>
@@ -838,13 +873,14 @@ namespace PS150.UI.Windows
                     _outputDevice = null;
                 }
 
-                // krok114: GM (Windows "Microsoft GS Wavetable Synth", banka
-                // _002_GeneralMIDI) je od téhle verze zase JEDNA Z VOLEB v
-                // AvailablePlaybackBanks/AvailableDrumBanks výš (viz
-                // GsWavetableFileSynth) - ne tichá záloha, na kterou se skáče
-                // samo. Když se ani jednu banku (tón/bicí), AŤ JE ZVOLENÁ
-                // JAKÁKOLIV, nepodaří vytvořit, přehrávání souboru SELŽE
-                // (PlaybackFailed, viz catch níž) - ať je hned vidět PROČ.
+                // krok102: dřívější záloha na GM (Windows "Microsoft GS Wavetable
+                // Synth", viz smazané GsWavetableOut/SharedGmOutput) byla ZRUŠENA -
+                // uživatel ji nechtěl dál udržovat (vyžadovala vlastní sdílené
+                // spojení kvůli omezení "jen jeden handle najednou", viz krok64, a
+                // nešla by vůbec měřit/mixovat bez WASAPI loopbacku). Když se tedy
+                // ani jednu banku (tón/bicí) nepodaří vytvořit, přehrávání souboru
+                // teď rovnou SELŽE (PlaybackFailed, viz catch níž) - ať je hned
+                // vidět PROČ, místo tichého skoku na Windows syntezátor.
                 if (_outputDevice == null)
                 {
                     var reasons = new List<string>();
@@ -864,42 +900,26 @@ namespace PS150.UI.Windows
                 if (tonalEngine is ISampleProvider tonalSample) sources.Add(tonalSample);
                 if (drumEngine is ISampleProvider drumSample) sources.Add(drumSample);
 
-                // krok114: obě banky (tón i bicí) zvolené jako _002_GeneralMIDI
-                // (GsWavetableFileSynth) - ŽÁDNÝ z enginů nemá ISampleProvider
-                // (zvuk jde mimo mixpult rovnou do Windows, viz tamní komentář),
-                // takže sources zůstane prázdný. SummingSampleProvider s
-                // prázdným seznamem by nemělo kam sáhnout pro WaveFormat - mixpult
-                // (_stereoChannelStrip) i sdílený _waveOut proto v tomhle
-                // (jediném) případě vůbec nevznikají; .mid se přesto přehraje
-                // normálně, jen bez EQ/VU metru - přesně jak je u téhle banky
-                // očekávané.
-                if (sources.Count == 0)
-                {
-                    _stereoChannelStrip = null;
-                }
-                else
-                {
-                    ISampleProvider mixed = sources.Count == 1 ? sources[0] : new SummingSampleProvider(sources);
+                ISampleProvider mixed = sources.Count == 1 ? sources[0] : new SummingSampleProvider(sources);
 
-                    // krok104: ZJEDNODUŠENÍ (stejný duch jako jinde v projektu,
-                    // např. OplMidiSynth/SyntheticMidiSynth) - VŠECHNY dnešní enginy
-                    // (Sf2MidiSynth/OplMidiSynth/SyntheticMidiSynth) jsou napevno
-                    // stereo (WaveFormat.Channels == 2), takže se tu zatím řeší jen
-                    // STEREO větev (dva mono mixpulty + jeden stereo 32pásmový
-                    // ekvalizér, stejně jako u .mp3). Mono větev (jeden mono
-                    // mixpult+EQ, viz zadání uživatele) nemá dnes na čem se
-                    // otestovat - přibude, až bude mít .mid přehrávač k dispozici
-                    // doopravdy mono engine (srovnej AudioEngine.LiveChannel, kde
-                    // je to naopak - živé hraní JE napevno mono).
-                    _stereoChannelStrip = mixed.WaveFormat.Channels == 2
-                        ? new StereoMonoChannelSampleProvider(mixed)
-                        : null;
-                    ISampleProvider outChain = _stereoChannelStrip ?? mixed;
+                // krok104: ZJEDNODUŠENÍ (stejný duch jako jinde v projektu,
+                // např. OplMidiSynth/SyntheticMidiSynth) - VŠECHNY dnešní enginy
+                // (Sf2MidiSynth/OplMidiSynth/SyntheticMidiSynth) jsou napevno
+                // stereo (WaveFormat.Channels == 2), takže se tu zatím řeší jen
+                // STEREO větev (dva mono mixpulty + jeden stereo 32pásmový
+                // ekvalizér, stejně jako u .mp3). Mono větev (jeden mono
+                // mixpult+EQ, viz zadání uživatele) nemá dnes na čem se
+                // otestovat - přibude, až bude mít .mid přehrávač k dispozici
+                // doopravdy mono engine (srovnej AudioEngine.LiveChannel, kde
+                // je to naopak - živé hraní JE napevno mono).
+                _stereoChannelStrip = mixed.WaveFormat.Channels == 2
+                    ? new StereoMonoChannelSampleProvider(mixed)
+                    : null;
+                ISampleProvider outChain = _stereoChannelStrip ?? mixed;
 
-                    _waveOut = new WaveOutEvent { DesiredLatency = 200, NumberOfBuffers = 4 };
-                    _waveOut.Init(new SampleToWaveProvider16(outChain));
-                    _waveOut.Play();
-                }
+                _waveOut = new WaveOutEvent { DesiredLatency = 200, NumberOfBuffers = 4 };
+                _waveOut.Init(new SampleToWaveProvider16(outChain));
+                _waveOut.Play();
 
                 // NOVÉ: tolerantní čtení - některé (hlavně herní) .mid soubory mají
                 // v řídicí události hodnotu mimo rozsah 0-127 (např. 128). DryWetMidi
@@ -1082,22 +1102,9 @@ namespace PS150.UI.Windows
                                 // _melodicRegister - viz PercussionChannel.
                                 bool isDrumPc = (int)pc.Channel == PercussionChannel;
                                 bool registerForced = isDrumPc ? _drumRegister != 0 : _melodicRegister != 0;
-                                // krok114: NESMÍ se ptát "_outputDevice is ISupportsDrumRegister/
-                                // ISupportsMelodicRegister" - _outputDevice je vždycky
-                                // DualEngineMidiOut, a ten OBĚ rozhraní implementuje VŽDY
-                                // (strukturálně), ať je tónový/bicí subengine uvnitř
-                                // jakýkoliv - takže by to vyšlo "true" i pro GsWavetableFileSynth
-                                // (banka 2), který si sám NIC nesleduje a Program Change by mu
-                                // tak klidně mohl ze souboru přepsat vynucený rejstřík hned na
-                                // první notě. Ptáme se proto rovnou DualEngineMidiOut na
-                                // KONKRÉTNÍ subengine (viz TonalSelfTracksMelodicRegister/
-                                // DrumSelfTracksDrumRegister) - fallback na starou (pro
-                                // ostatní tvary _outputDevice) jen pro jistotu, dnes se nepoužije.
                                 bool engineTracksItself = isDrumPc
-                                    ? (_outputDevice as DualEngineMidiOut)?.DrumSelfTracksDrumRegister
-                                        ?? (_outputDevice is ISupportsDrumRegister)
-                                    : (_outputDevice as DualEngineMidiOut)?.TonalSelfTracksMelodicRegister
-                                        ?? (_outputDevice is ISupportsMelodicRegister);
+                                    ? _outputDevice is ISupportsDrumRegister
+                                    : _outputDevice is ISupportsMelodicRegister;
                                 if (!registerForced || engineTracksItself)
                                     _outputDevice.SendEvent(e.Event);
                                 break;
@@ -1494,15 +1501,15 @@ namespace PS150.UI.Windows
             // Stejná nota rozeznívaná znovu, přestože předchozí pořád zní s
             // JINÝM posunem (ladění se mezitím změnilo) - tu starou nejdřív
             // vypneme, jinak by jí nikdo nikdy neposlal NoteOff.
-            if (_sentNotes.TryGetValue((channel, note), out int previouslySent) && previouslySent != sentNote)
+            if (_sentNotes.TryGetValue((channel, note), out var previous) && previous.SentNote != sentNote)
             {
-                device.SendEvent(new NoteOffEvent((SevenBitNumber)previouslySent, (SevenBitNumber)0)
+                device.SendEvent(new NoteOffEvent((SevenBitNumber)previous.SentNote, (SevenBitNumber)0)
                 {
                     Channel = noteOn.Channel
                 });
             }
 
-            _sentNotes[(channel, note)] = sentNote;
+            _sentNotes[(channel, note)] = (sentNote, noteOn.Velocity);
 
             if (sentNote == note)
             {
@@ -1538,11 +1545,11 @@ namespace PS150.UI.Windows
         {
             // Nota, kterou jsme nikdy nerozezněli (např. byla mimo rozsah),
             // se ani nevypíná.
-            if (!_sentNotes.TryGetValue((channel, note), out int sentNote)) return;
+            if (!_sentNotes.TryGetValue((channel, note), out var sent)) return;
 
             _sentNotes.Remove((channel, note));
 
-            device.SendEvent(new NoteOffEvent((SevenBitNumber)sentNote, velocity)
+            device.SendEvent(new NoteOffEvent((SevenBitNumber)sent.SentNote, velocity)
             {
                 Channel = (FourBitNumber)channel
             });
