@@ -722,28 +722,27 @@ namespace PS150.UI.Windows
             }));
         }
 
+        // krok118: kolečko myši už NEOVLÁDÁ celkovou hlasitost (na to jsou
+        // šipky nahoru/dolu, viz Window_KeyDown) - kolečko teď mění VÝHRADNĚ
+        // hodnotu právě zaostřeného pole (Tab), a nic jiného, nikdy najednou.
+        // Žádná závislost na přesné poloze myšího kurzoru vůči buňkám mřížky
+        // (to byl zdroj té nestability předtím, viz zrušené krok117) - bereme
+        // rovnou _form.Focused, takže pokud není zaostřené žádné pole, kolečko
+        // nedělá vůbec nic.
         private void Window_MouseWheel(object sender, MouseWheelEventArgs e)
         {
-            // NOVÉ: kolečko nad textovým polem mění jeho hodnotu, jinde hlasitost jako dřív.
-            Point p = e.GetPosition(RootCanvas);
-            if (p.X >= 0 && p.Y >= 0)
+            e.Handled = true;
+
+            var focused = _form.Focused;
+            if (focused == null) return;
+
+            int notches = e.Delta / 120;
+            if (notches == 0) notches = Math.Sign(e.Delta);
+
+            if (_form.Wheel(focused.Row, focused.Col, notches, CurrentStepSize()))
             {
-                int col = (int)(p.X / _grid.CellWidth);
-                int row = (int)(p.Y / _grid.CellHeight);
-
-                int notches = e.Delta / 120;
-                if (notches == 0) notches = Math.Sign(e.Delta);
-
-                if (_form.Wheel(row, col, notches, CurrentStepSize()))
-                {
-                    RenderDashboard();
-                    e.Handled = true;
-                    return;
-                }
+                RenderDashboard();
             }
-
-            ChangeVolume(e.Delta > 0 ? 5 : -5);
-            RenderDashboard();
         }
 
         private void Window_KeyDown(object sender, KeyEventArgs e)
@@ -2191,7 +2190,14 @@ namespace PS150.UI.Windows
                 _grid.ResetColor();
                 Segment(label, ConsoleColor.Cyan);
 
-                _form.Place(field, 3, _grid.CursorX, FieldForm.FieldWidth(field.Parameter));
+                // krok119: natvrdo zapsaná "3" tady neodpovídala skutečnému
+                // řádku mřížky (SetCursorPosition výš nastavuje CursorY na 7) -
+                // Place tak hlásil formuláři jiný řádek, než na jakém se pole
+                // doopravdy kreslilo. Click/Wheel počítají řádek z reálné
+                // pixelové pozice myši (_grid.CursorY v době vykreslení), takže
+                // HitTest nikdy nenašel shodu - myš se sem proto vůbec netrefila,
+                // fungoval jen Tab (ten jede podle pořadí polí, ne podle Row/Col).
+                _form.Place(field, _grid.CursorY, _grid.CursorX, FieldForm.FieldWidth(field.Parameter));
 
                 switch (_form.StyleOf(field))
                 {
@@ -3076,7 +3082,12 @@ namespace PS150.UI.Windows
                     for (int k = 0; k < usedChannels.Length; k++)
                     {
                         int channel = usedChannels[k];
-                        string channelLabel = channel == 9 ? "D10" : $"C{channel + 1:D2}";
+                        // krok116: číslo kanálu (C01, C02...) nic neříká o tom, co
+                        // na něm hraje - zobrazíme radši číslo PROGRAMU (nástroje),
+                        // "lidsky" 1-128 jako jinde v aplikaci (UniR/DrmR), viz
+                        // GmPianoMidiPlayer.GetChannelProgram. Bicí kanál (D10)
+                        // zůstává beze změny - tam číslo programu nic neřeší.
+                        string channelLabel = channel == 9 ? "D10" : $"N{_midiPlayer.GetChannelProgram(channel) + 1:D3}";
                         bool isDrumChannel = channel == 9;
                         string notes = notesByChannel.TryGetValue(channel, out var noteEntries)
                             ? string.Join(" ", noteEntries.Select(n => isDrumChannel

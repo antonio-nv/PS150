@@ -294,6 +294,19 @@ namespace PS150.UI.Windows
         private const double PitchBendRangeCents = 200.0;
         private readonly double[] _channelBendCents = new double[16];
 
+        // krok116: číslo aktuálně znějícího programu (nástroje) na každém
+        // kanálu, 0-127 (GM default = 0 = Acoustic Grand Piano, dokud nepřijde
+        // jiný Program Change) - čistě pro ZOBRAZENÍ v okně (viz
+        // FileBrowserWindow.RenderMidiStaffs, štítek osnovy "N062" místo
+        // "C07"). Aktualizuje se jen tehdy, když jde o SKUTEČNĚ znějící
+        // program (viz komentáře u míst, která do pole zapisují) - při
+        // vynuceném univerzálním rejstříku (UniR/DrmR) tam je rovnou ČÍSLO
+        // TOHO REJSTŘÍKU, ne to, co by chtěl (a nedostane) soubor.
+        private readonly int[] _channelProgram = new int[16];
+
+        /// <summary>krok116: aktuální program (nástroj) na daném kanálu, 0-127 - viz _channelProgram výš. Čte FileBrowserWindow pro zobrazení.</summary>
+        public int GetChannelProgram(int channel) => _channelProgram[Math.Clamp(channel, 0, 15)];
+
         // ------------------------------------------------------------------
         // NOVÉ: ladění / transpozice (klávesa t ve FileBrowserWindow).
         //
@@ -1016,6 +1029,7 @@ namespace PS150.UI.Windows
                 KeyPrefersFlats = keySignature != null && keySignature.Key < 0;
 
                 Array.Clear(_channelBendCents, 0, _channelBendCents.Length);
+                Array.Clear(_channelProgram, 0, _channelProgram.Length);   // krok116: GM default = 0 (Acoustic Grand Piano), dokud nepřijde jiný Program Change
             }
             catch (Exception ex)
             {
@@ -1066,6 +1080,7 @@ namespace PS150.UI.Windows
                     {
                         Channel = (FourBitNumber)channel
                     });
+                    _channelProgram[channel] = gmProgram;   // krok116: vynucený rejstřík - tohle teď skutečně zní, ne co by chtěl soubor
                 }
             }
 
@@ -1156,6 +1171,12 @@ namespace PS150.UI.Windows
                                         ?? (_outputDevice is ISupportsMelodicRegister);
                                 if (!registerForced || engineTracksItself)
                                     _outputDevice.SendEvent(e.Event);
+
+                                // krok116: pro ZOBRAZENÍ (viz GetChannelProgram) si pamatujeme
+                                // skutečně znějící program - jen když NENÍ vynucený (jinak tam
+                                // už je správné číslo z PlayAsync výš, viz "krok116" tam).
+                                if (!registerForced)
+                                    _channelProgram[(int)pc.Channel] = (int)pc.ProgramNumber;
                                 break;
 
                             case ControlChangeEvent panCc when panCc.ControlNumber == PanControlNumber:
@@ -1193,6 +1214,11 @@ namespace PS150.UI.Windows
                                 // níž pak pošle jen jemné doladění z ladění).
                                 Array.Clear(_channelBendCents, 0, _channelBendCents.Length);
                                 Array.Clear(_fileBendCents, 0, _fileBendCents.Length);
+                                // krok116: GM System On/GS Reset/XG System On vrací i program
+                                // (nástroj) všech kanálů na výchozí (Acoustic Grand Piano) -
+                                // zobrazení (viz GetChannelProgram) ať to odráží taky, jinak by
+                                // po resetu ukazovalo starý, už neplatný nástroj.
+                                Array.Clear(_channelProgram, 0, _channelProgram.Length);
                                 ReassertChannelState();
                                 break;
 
