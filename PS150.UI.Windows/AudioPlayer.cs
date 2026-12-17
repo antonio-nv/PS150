@@ -65,6 +65,11 @@ namespace PS150.UI.Windows
         // a platí pro každý další Load(), dokud ji někdo nezmění.
         private double _speedFactor = 1.0;
 
+        // krok120: "za chodu vyměnitelný" začátek řetězce - viz SwappableSampleProvider
+        // níž a komentář u SetSpeedFactor/BuildTuningChain. Díky němu se při
+        // změně transpozice/ladění nemusí zavírat a znovu otevírat zvukovka.
+        private SwappableSampleProvider? _tuningSwap;
+
         // NOVÉ: síťový výstup. Cíl se nastavuje zvenčí (SetNetworkTarget);
         // _networkOutput je jeden proud pro všechny skladby po sobě, dokud je
         // příjemce dostupný (příjemce tak mezi skladbami nic nerestartuje).
@@ -147,16 +152,17 @@ namespace PS150.UI.Windows
             // Stop(), jinak by zrušení vyvolalo falešné "doehráno".
             DisposeRoute();
 
-            ISampleProvider chain = _audioFile;
-
-            if (Math.Abs(_speedFactor - 1.0) > 1e-9)
-            {
-                int originalRate = _audioFile.WaveFormat.SampleRate;
-                int declaredRate = Math.Max(1000, (int)Math.Round(originalRate * _speedFactor));
-
-                chain = new DeclaredRateSampleProvider(_audioFile, declaredRate);
-                chain = new WdlResamplingSampleProvider(chain, originalRate);
-            }
+            // krok120: varispeed řetězec se dřív stavěl přímo tady a při
+            // KAŽDÉ změně ladění (SetSpeedFactor) se celý BuildOutput volal
+            // znovu od nuly - včetně zahození a nového otevření zvukovky
+            // (WasapiRoute). Na některém HW/ovladači (typicky novější, s
+            // hybridní architekturou jader) umí otevření WASAPI výstupu trvat
+            // i přes půl sekundy, což bylo slyšet jako zaseknutí přehrávání.
+            // Teď je začátek řetězce schovaný za _tuningSwap - vyměnitelný
+            // zdroj, jehož VNITŘNÍ zdroj umí SetSpeedFactor měnit za chodu,
+            // beze změny downstream (metering, kanálový pás, zvukovka).
+            _tuningSwap = new SwappableSampleProvider(BuildTuningChain());
+            ISampleProvider chain = _tuningSwap;
 
             // 1. Passively inspect raw audio peaks (Pre-Fader / WinAmp style)
             _meteringProvider = new MeteringSampleProvider(chain);
@@ -244,6 +250,7 @@ namespace PS150.UI.Windows
             _route.Dispose();
             _route = null;
             _routeIsNetwork = false;
+            _tuningSwap = null;
         }
 
         private void DisposeNetworkOutput()
@@ -281,9 +288,9 @@ namespace PS150.UI.Windows
         /// <summary>
         /// NOVÉ: Nastaví poměr rychlosti přehrávání (ladění varispeedem).
         /// 1.0 = beze změny, 1.0595 = o půltón výš a o 5,95 % rychleji.
-        /// Funguje i za chodu: výstup se krátce přeruší, sestaví znovu a
-        /// přehrávání pokračuje na stejném místě souboru a ve stejném
-        /// stavu (hraje / pauza).
+        /// krok120: funguje za chodu BEZ přerušení - zvukovka se nezavírá
+        /// ani znovu neotevírá, vymění se jen vnitřní zdroj vzorků
+        /// (_tuningSwap), viz BuildTuningChain.
         /// </summary>
         public void SetSpeedFactor(double factor)
         {
@@ -298,7 +305,38 @@ namespace PS150.UI.Windows
             // pro příští Load().
             if (_audioFile == null || _route == null) return;
 
-            RebuildKeepingState();
+            // krok120: dřív tu bylo RebuildKeepingState() - to zahodilo
+            // a znovu otevřelo celou zvukovku (BuildOutput). Teď se jen
+            // vymění vnitřní zdroj _tuningSwap podle nového _speedFactor;
+            // zvukovka (WasapiRoute) běží dál beze změny a beze zaseknutí.
+            // _tuningSwap by tu neměl být nikdy null, když _route existuje
+            // (BuildOutput ho vytváří vždy společně s trasou) - kdyby přesto
+            // byl, chová se to jako dřív (hodnota se použije až při dalším
+            // Load()/BuildOutput).
+            _tuningSwap?.SetSource(BuildTuningChain());
+        }
+
+        /// <summary>
+        /// krok120: sestaví (jen) varispeed část řetězce podle aktuálního
+        /// _speedFactor - buď beze změny (přímo _audioFile, faktor 1.0),
+        /// nebo DeclaredRate+WdlResampling (viz komentář u BuildOutput).
+        /// Výstupní WaveFormat je pro KAŽDÝ faktor stejný (stejné kanály,
+        /// zpátky na originalRate) - proto je bezpečné tohle vyměnit za
+        /// chodu přes SwappableSampleProvider.SetSource, aniž by si toho
+        /// cokoliv po proudu (metering, kanálový pás, zvukovka) vůbec všimlo.
+        /// </summary>
+        private ISampleProvider BuildTuningChain()
+        {
+            if (_audioFile == null) throw new InvalidOperationException("BuildTuningChain: soubor není načtený.");
+
+            if (Math.Abs(_speedFactor - 1.0) <= 1e-9) return _audioFile;
+
+            int originalRate = _audioFile.WaveFormat.SampleRate;
+            int declaredRate = Math.Max(1000, (int)Math.Round(originalRate * _speedFactor));
+
+            ISampleProvider chain = new DeclaredRateSampleProvider(_audioFile, declaredRate);
+            chain = new WdlResamplingSampleProvider(chain, originalRate);
+            return chain;
         }
 
         /// <summary>Znovu sestaví výstup a vrátí ho do stavu, v jakém byl (hraje / pauza).</summary>
@@ -557,6 +595,56 @@ namespace PS150.UI.Windows
             }
 
             public int Read(float[] buffer, int offset, int count) => _source.Read(buffer, offset, count);
+        }
+
+        /// <summary>
+        /// krok120: "za chodu vyměnitelný" zdroj vzorků - Read() vždy čte z
+        /// toho zdroje, který je PRÁVĚ nastavený (SetSource); zámek jen
+        /// kraťoučce chrání samotnou výměnu ukazatele, ne čtení samo.
+        ///
+        /// WaveFormat musí zůstat u VŠECH zdrojů, které se kdy nastaví,
+        /// STEJNÝ (stejný počet kanálů i vzorkovací kmitočet) - jinak by to
+        /// rozhodilo všechno po proudu (metering, kanálový pás, WASAPI
+        /// výstup), co si WaveFormat přečetlo jen jednou na začátku a dál ho
+        /// nehlídá. BuildTuningChain tuhle podmínku splňuje sám od sebe
+        /// (viz jeho komentář).
+        ///
+        /// Díky tomuhle se při změně transpozice/ladění (SetSpeedFactor)
+        /// nemusí zavírat a znovu otevírat zvukovka - vymění se jen VNITŘNÍ
+        /// zdroj (surový soubor, nebo varispeed řetězec), výstup běží dál
+        /// plynule.
+        /// </summary>
+        private sealed class SwappableSampleProvider : ISampleProvider
+        {
+            private readonly object _gate = new object();
+            private ISampleProvider _source;
+
+            public SwappableSampleProvider(ISampleProvider initialSource)
+            {
+                _source = initialSource;
+                WaveFormat = initialSource.WaveFormat;
+            }
+
+            public WaveFormat WaveFormat { get; }
+
+            public void SetSource(ISampleProvider newSource)
+            {
+                if (newSource.WaveFormat.SampleRate != WaveFormat.SampleRate
+                    || newSource.WaveFormat.Channels != WaveFormat.Channels)
+                {
+                    throw new InvalidOperationException(
+                        "SwappableSampleProvider: nový zdroj má jiný vzorkovací kmitočet nebo počet kanálů.");
+                }
+
+                lock (_gate) { _source = newSource; }
+            }
+
+            public int Read(float[] buffer, int offset, int count)
+            {
+                ISampleProvider current;
+                lock (_gate) { current = _source; }
+                return current.Read(buffer, offset, count);
+            }
         }
     }
 }
