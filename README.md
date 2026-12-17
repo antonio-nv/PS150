@@ -25,6 +25,13 @@ rozšíření (elektronické varhany na Raspberry Pi).
 - přehrávač filmů - pouze fullscreen bez možnosti minimalizace
 - procházení v souborech v adresáři bez playlistu  
 
+## Datasheety
+
+- [PCM1681](https://www.ti.com/product/PCM1681) (Texas Instruments)
+- [PCM1690](https://www.ti.com/product/PCM1690) (Texas Instruments)
+- [PCM1808](https://www.ti.com/product/PCM1808) (Texas Instruments)
+- [PCM5102A](https://www.ti.com/product/PCM5102A) (Texas Instruments)
+
 ## Stav projektu
 
 ⚠️ Projekt je ve **rané fázi vývoje**. Struktura i API se mohou často měnit, řada částí
