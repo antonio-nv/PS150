@@ -362,3 +362,6 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 fotky/
+
+# Cizí dokumentace (datasheety apod.) - z licenčních důvodů nezveřejňovat
+/dokumentace-neverejna/

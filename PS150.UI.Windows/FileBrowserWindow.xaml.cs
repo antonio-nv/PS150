@@ -102,7 +102,7 @@ namespace PS150.UI.Windows
         private readonly Dictionary<(int Channel, int Note), double> _midiActiveNotes = new();
         private int[] _midiUsedChannels = Array.Empty<int>();
         private bool _midiFinishedNaturally = false;
-        private string? _midiErrorMessage = null;
+        private string? _fileErrorMessage = null;   // krok121: chyba načtení/přehrání souboru (dřív jen .mid)
 
         private double _leftDb = -120.0;
         private double _rightDb = -120.0;
@@ -120,8 +120,20 @@ namespace PS150.UI.Windows
         // RenderWidgetPreview níž pro skutečné použití.
         // ==================================================================
 
-        /// <summary>Stejná podmínka, jakou si dřív RenderDashboard/RenderWidgetPreview počítaly zvlášť pro sebe - .mid soubor hraje, dokud není na pauze; cokoliv jiného (.mp3) podle AudioPlayer.IsPlaying.</summary>
-        private bool IsActuallyPlaying => _isMidiMode ? !_midiPlayer.IsPaused : _audioPlayer.IsPlaying;
+        /// <summary>Stejná podmínka, jakou si dřív RenderDashboard/RenderWidgetPreview počítaly zvlášť pro sebe - .mid soubor hraje, dokud není na pauze; cokoliv jiného (.mp3) podle AudioPlayer.IsActive (krok121: dřív IsPlaying, to ale mezi dvěma soubory na chvíli spadlo na false a s připojeným MIDI probliklo živé hraní).</summary>
+        private bool IsActuallyPlaying => FileError == null && (_isMidiMode ? !_midiPlayer.IsPaused : _audioPlayer.IsActive);
+
+        /// <summary>krok121: proč aktuální soubor nehraje (null = bez chyby). Po chybě se STOJÍ (nepřechází se na další soubor, ať je problém vidět) a s připojeným MIDI je k dispozici živé hraní.</summary>
+        private string? FileError
+        {
+            get
+            {
+                lock (_midiNotesLock)
+                {
+                    return _fileErrorMessage ?? (_isMidiMode ? null : _audioPlayer.ErrorMessage);
+                }
+            }
+        }
 
         /// <summary>Živé hraní je AKTIVNÍ REŽIM mixpultu/EQ přesně tehdy, kdy se dřív zobrazoval varhanní panel (showOrganPanel v RenderDashboard) - připojená MIDI klávesnice a zrovna nehraje žádný soubor.</summary>
         private bool IsLiveModeActive => (App.Input?.IsLiveDeviceConnected ?? false) && !IsActuallyPlaying;
@@ -501,7 +513,7 @@ namespace PS150.UI.Windows
             };
             _midiPlayer.PlaybackFailed += ex =>
             {
-                lock (_midiNotesLock) { _midiErrorMessage = ex.Message; }
+                lock (_midiNotesLock) { _fileErrorMessage = ex.Message; }
             };
         }
 
@@ -817,9 +829,14 @@ namespace PS150.UI.Windows
         /// <summary>Obdoba hlavní smyčky v dřívějším VgaEngine.Run() - jen bez čtení vstupu (to teď řeší Window_KeyDown/MouseWheel/tlačítka výše).</summary>
         private void Tick()
         {
-            if (!_isMidiMode && !_isPaused && _audioPlayer.TotalTime > TimeSpan.Zero)
+            // krok121: konec souboru se pozná podle toho, že výstupu opravdu došla
+            // data (ReachedEnd), ne podle zbývajícího času. TotalTime je u MP3 bez
+            // hlavičky Xing jen odhad: když vyšel delší než skutečnost, čekalo se tu
+            // na konec, který nikdy nepřišel (a s připojeným MIDI se rozsvítilo živé
+            // hraní); když kratší, skladba se uťala. Soubory teď dohrají celé.
+            if (!_isMidiMode && !_isPaused)
             {
-                if (_audioPlayer.CurrentTime >= _audioPlayer.TotalTime - TimeSpan.FromMilliseconds(300))
+                if (_audioPlayer.ReachedEnd)
                 {
                     AdvanceToNextFile();
                     if (HandoffFile != null) { Close(); return; }
@@ -914,12 +931,27 @@ namespace PS150.UI.Windows
             _settingsSaveTimer.Start();
         }
 
+        /// <summary>krok121: PlayAsync se nečeká, takže výjimka mimo jeho vlastní ošetření by se tiše ztratila - tady se z ní stane viditelná chyba souboru.</summary>
+        private async System.Threading.Tasks.Task PlayMidiFileAsync(string filePath)
+        {
+            try
+            {
+                await _midiPlayer.PlayAsync(filePath);
+            }
+            catch (Exception ex)
+            {
+                if (_navigator.CurrentFile != filePath) return;   // mezitím se hraje jiný soubor
+                lock (_midiNotesLock) { _fileErrorMessage = ex.Message; }
+            }
+        }
+
         private void UpdateFileTypeState()
         {
             string currentFile = _navigator.CurrentFile ?? "";
             string ext = Path.GetExtension(currentFile).ToLowerInvariant();
 
             _isMidiMode = (ext == ".mid" || ext == ".midi" || ext == ".kar");
+            lock (_midiNotesLock) { _fileErrorMessage = null; }
 
             if (_isMidiMode)
             {
@@ -931,7 +963,6 @@ namespace PS150.UI.Windows
                     _midiActiveNotes.Clear();
                     _midiUsedChannels = Array.Empty<int>();
                     _midiFinishedNaturally = false;
-                    _midiErrorMessage = null;
                 }
 
                 if (File.Exists(currentFile))
@@ -941,7 +972,7 @@ namespace PS150.UI.Windows
                     // hlasitost všem kanálům - první noty by tak mohly zaznít
                     // naplno, než dojde na SetVolume níž.
                     _midiPlayer.SetVolume(_volume);
-                    _ = _midiPlayer.PlayAsync(currentFile);
+                    _ = PlayMidiFileAsync(currentFile);
                     _midiPlayer.SetVolume(_volume);
                     _midiPlayer.SetDrumsEnabled(_settings.DrumsEnabled);
 
@@ -963,10 +994,22 @@ namespace PS150.UI.Windows
 
                 if (File.Exists(currentFile))
                 {
-                    _audioPlayer.Load(currentFile);
-                    _audioPlayer.Volume = _volume / 100.0f;
-                    _audioPlayer.Play();
                     _isPaused = false;
+
+                    // krok121: vadný soubor dřív shodil celou appku (výjimka z Load).
+                    // Teď se jen zastaví s hláškou, stejně jako u .mid.
+                    try
+                    {
+                        _audioPlayer.Load(currentFile);
+                        _audioPlayer.Volume = _volume / 100.0f;
+                        _audioPlayer.Play();
+                    }
+                    catch (Exception ex)
+                    {
+                        _audioPlayer.Stop();
+                        lock (_midiNotesLock) { _fileErrorMessage = ex.Message; }
+                        return;
+                    }
 
                     // krok99: Load() vytváří StereoMonoChannelSampleProvider (a tedy i
                     // LeftEq32/RightEq32/LeftAnalyzer32/RightAnalyzer32) úplně ZNOVA -
@@ -2013,7 +2056,7 @@ namespace PS150.UI.Windows
             string folderPath = Path.GetDirectoryName(currentFile) ?? "";
             string fullPath = string.IsNullOrEmpty(folderPath) ? currentFile : $"{folderPath}\\{fileName}";
 
-            bool isActuallyPlaying = _isMidiMode ? !_midiPlayer.IsPaused : _audioPlayer.IsPlaying;
+            bool isActuallyPlaying = IsActuallyPlaying;
 
             // ============ Řádek 0: titulek okna + transportní tlačítka + [_] [X] ============
             // (souřadnice tlačítek viz AddTransportButtons a Window_MouseLeftButtonDown)
@@ -3001,17 +3044,23 @@ namespace PS150.UI.Windows
         private void RenderStatusArea()
         {
             bool midiConnected = App.Input?.IsLiveDeviceConnected ?? false;
-            bool isActuallyPlaying = _isMidiMode ? !_midiPlayer.IsPaused : _audioPlayer.IsPlaying;
+            bool isActuallyPlaying = IsActuallyPlaying;
             bool showOrganPanel = midiConnected && !isActuallyPlaying;
 
             int[] usedChannels = Array.Empty<int>();
             (int Channel, int Note, double BendCents)[] activeNotesSnapshot = Array.Empty<(int, int, double)>();
-            string? errorMessage = null;
+            string? errorMessage = FileError;
             List<string>? errorLines = null;
             string? seekDiagnostic = null;
             int staffRows = 0;
 
-            if (_isMidiMode)
+            // krok121: hláška o chybě platí pro všechny formáty, nejen .mid.
+            if (errorMessage != null)
+            {
+                errorLines = TextLayout.WrapPath(errorMessage, Cols - 1);
+                staffRows = 1 + errorLines.Count;
+            }
+            else if (_isMidiMode)
             {
                 lock (_midiNotesLock)
                 {
@@ -3019,19 +3068,10 @@ namespace PS150.UI.Windows
                     activeNotesSnapshot = _midiActiveNotes
                         .Select(kv => (Channel: kv.Key.Channel, Note: kv.Key.Note, BendCents: kv.Value))
                         .ToArray();
-                    errorMessage = _midiErrorMessage;
                 }
 
-                if (errorMessage != null)
-                {
-                    errorLines = TextLayout.WrapPath(errorMessage, Cols - 1);
-                    staffRows = 1 + errorLines.Count;
-                }
-                else
-                {
-                    seekDiagnostic = _midiPlayer.LastSeekDiagnostic;
-                    staffRows = Math.Max((usedChannels.Length + StaffColumns - 1) / StaffColumns, 1) + (string.IsNullOrEmpty(seekDiagnostic) ? 0 : 1);
-                }
+                seekDiagnostic = _midiPlayer.LastSeekDiagnostic;
+                staffRows = Math.Max((usedChannels.Length + StaffColumns - 1) / StaffColumns, 1) + (string.IsNullOrEmpty(seekDiagnostic) ? 0 : 1);
             }
 
             // Čas, hlasitost, ladění, AJI a výstup jsou už v řádku 3 záhlaví
@@ -3055,7 +3095,7 @@ namespace PS150.UI.Windows
             _grid.SetCursorPosition(0, HeaderRows);
 
             // ---- notové osnovy (jen u .mid, hned pod přehrávačem) ----
-            if (_isMidiMode)
+            if (_isMidiMode || errorMessage != null)
             {
                 if (errorMessage != null)
                 {

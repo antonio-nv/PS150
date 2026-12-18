@@ -1018,6 +1018,15 @@ namespace PS150.UI.Windows
                     .OrderBy(c => c)
                     .ToArray();
 
+                // krok121: čtení výš je schválně tolerantní (krok51/52), takže úplný
+                // nesmysl může projít jako "prázdná skladba". Ta by hned skončila a
+                // přeskočilo by se na další soubor, aniž by si toho kdokoliv všiml -
+                // proto je to chyba (PlaybackFailed), stejně jako nečitelný soubor.
+                if (usedChannels.Length == 0)
+                {
+                    throw new InvalidDataException("V souboru nejsou žádné noty.");
+                }
+
                 // Tónina souboru - Key < 0 znamená béčkovou tóninu (F dur,
                 // B dur, Es dur...). Bereme první KeySignatureEvent v
                 // souboru (typicky hned na začátku); pokud soubor žádný

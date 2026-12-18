@@ -77,7 +77,29 @@ namespace PS150.UI.Windows
         private ReceiverInfo? _networkInfo;
         private NetworkAudioOutput? _networkOutput;
 
-        public event Action? PlaybackEnded;
+        // krok121: co se stalo s přehráváním - viz IsActive/ReachedEnd níž.
+        private bool _playRequested;   // uživatel chce, aby soubor hrál (Play bez následné Pause/Stop)
+        private bool _reachedEnd;      // zvuk opravdu došel do konce souboru
+        private bool _outputFailed;    // výstup skončil chybou (např. odpojená zvukovka)
+
+        /// <summary>
+        /// krok121: True, když zvuk SKUTEČNĚ došel do konce (výstupu došla data) -
+        /// nezávisle na TotalTime. Ta je u MP3 s proměnným tokem bez hlavičky Xing
+        /// jen odhad, klidně o minuty delší než skutečnost, takže se podle ní
+        /// konec poznat nedá. Platí až do dalšího Load()/Stop().
+        /// </summary>
+        public bool ReachedEnd => _reachedEnd;
+
+        /// <summary>krok121: důvod, proč výstup skončil chybou (null = bez chyby). Po chybě se na další soubor nepřechází.</summary>
+        public string? ErrorMessage { get; private set; }
+
+        /// <summary>
+        /// krok121: True od Play() do Pause()/Stop(), VČETNĚ okamžiku mezi
+        /// dohráním a načtením dalšího souboru. IsPlaying je v té mezeře už
+        /// false, a s připojeným MIDI proto probliklo živé hraní. Po chybě
+        /// výstupu je false (nic nehraje a samo už nezačne).
+        /// </summary>
+        public bool IsActive => _playRequested && !_outputFailed && _route != null;
 
         public float MaxLeftPeak { get; private set; }
         public float MaxRightPeak { get; private set; }
@@ -365,17 +387,41 @@ namespace PS150.UI.Windows
             else MaxRightPeak = MaxLeftPeak;
         }
 
-        private void OnRouteEnded()
+        // krok121: dřív se tu konec ověřoval proti TotalTime (u MP3 jen odhad).
+        // Trasa teď sama hlásí, jestli došla data, nebo nastala chyba - po chybě
+        // se na další soubor nepřechází, jinak by se proskákala celá složka.
+        private void OnRouteEnded(Exception? error)
         {
-            // Check if we reached the end of the file naturally
-            if (_audioFile != null && _audioFile.CurrentTime >= _audioFile.TotalTime - TimeSpan.FromMilliseconds(500))
+            // Soubor, ze kterého nepřišel ani jeden vzorek, není dohraný, ale vadný.
+            if (error == null && _audioFile != null && _audioFile.Position == 0)
             {
-                PlaybackEnded?.Invoke();
+                error = new System.IO.InvalidDataException("V souboru není žádný zvuk.");
+            }
+
+            if (error == null)
+            {
+                _reachedEnd = true;
+            }
+            else
+            {
+                _outputFailed = true;
+                ErrorMessage = error.Message;
             }
         }
 
-        public void Play() => _route?.Play();
-        public void Pause() => _route?.Pause();
+        public void Play()
+        {
+            _playRequested = true;
+            _outputFailed = false;
+            ErrorMessage = null;
+            _route?.Play();
+        }
+
+        public void Pause()
+        {
+            _playRequested = false;
+            _route?.Pause();
+        }
 
         public void Stop()
         {
@@ -383,6 +429,11 @@ namespace PS150.UI.Windows
 
             _audioFile?.Dispose();
             _audioFile = null;
+
+            _playRequested = false;
+            _reachedEnd = false;
+            _outputFailed = false;
+            ErrorMessage = null;
 
             MaxLeftPeak = 0f;
             MaxRightPeak = 0f;
@@ -437,8 +488,8 @@ namespace PS150.UI.Windows
             void Pause();
             void Stop();
 
-            /// <summary>Přehrávání skončilo (soubor došel, nebo ho zastavilo zařízení).</summary>
-            event Action? Ended;
+            /// <summary>Přehrávání skončilo samo: null = soubor došel, jinak chyba čtení/výstupu (krok121).</summary>
+            event Action<Exception?>? Ended;
         }
 
         /// <summary>Zvuková karta počítače přes WASAPI (stejně jako dřív).</summary>
@@ -446,7 +497,7 @@ namespace PS150.UI.Windows
         {
             private readonly WasapiOut _out;
 
-            public event Action? Ended;
+            public event Action<Exception?>? Ended;
 
             public WasapiRoute(ISampleProvider source)
             {
@@ -455,7 +506,7 @@ namespace PS150.UI.Windows
                 _out.PlaybackStopped += OnStopped;
             }
 
-            private void OnStopped(object? sender, StoppedEventArgs e) => Ended?.Invoke();
+            private void OnStopped(object? sender, StoppedEventArgs e) => Ended?.Invoke(e.Exception);
 
             public PlaybackState State => _out.PlaybackState;
             public void Play() => _out.Play();
@@ -486,7 +537,7 @@ namespace PS150.UI.Windows
             private volatile PlaybackState _state = PlaybackState.Stopped;
             private volatile bool _quit;
 
-            public event Action? Ended;
+            public event Action<Exception?>? Ended;
 
             public NetworkRoute(ISampleProvider source, NetworkAudioOutput output, SynchronizationContext? context)
             {
@@ -539,6 +590,7 @@ namespace PS150.UI.Windows
             {
                 var buffer = new float[NetworkDefaults.PacketFrames * 2];
                 bool endOfFile = false;
+                Exception? failure = null;
 
                 try
                 {
@@ -563,15 +615,15 @@ namespace PS150.UI.Windows
                 catch (Exception ex)
                 {
                     System.Diagnostics.Debug.WriteLine($"[AudioPlayer] Chyba síťového výstupu: {ex.Message}");
-                    endOfFile = true;
+                    failure = ex;
                 }
 
-                if (endOfFile && !_quit)
+                if ((endOfFile || failure != null) && !_quit)
                 {
                     _state = PlaybackState.Stopped;
 
-                    if (_context != null) _context.Post(_ => Ended?.Invoke(), null);
-                    else Ended?.Invoke();
+                    if (_context != null) _context.Post(_ => Ended?.Invoke(failure), null);
+                    else Ended?.Invoke(failure);
                 }
             }
         }
