@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using PS150.Core.Effects;
 using PS150.Core.Filters;
 using PS150.Core.Input;
 using PS150.Core.Network;
@@ -47,6 +48,18 @@ using PS150.Core.Output;
 //                           (výšky 0,1, hloubky 2,3) do karty a odpovídá na dotazy přehrávače
 //   --port 5150             UDP port pro příjem (výchozí podle NetworkDefaults)
 //   --delay 80              rezerva proti kolísání sítě v ms (kabel ~20-30, WiFi 80-120)
+//
+//   --room                  krok122: Hall/Room efekt - živý mikrofon (lokální, přes
+//                           zvukovou kartu ASRocku) -> RoomSimulator (plná umělá
+//                           místnost, viz PS150.Core/08_Effects/RoomSimulator.cs) ->
+//                           sluchátka (samostatné stereo zařízení, NE hlavní 5.1
+//                           výstup výhybky/mixéru výš). Ovládání: 1-8 vybere pole
+//                           (PreD/Size/RT60/Dif/HFtl/ErOd/Šíř/Mix), Nahoru/Dolů ho mění,
+//                           Q/Esc = konec. Používá --rate a --latency výš (sdílené se
+//                           zbytkem programu), navíc:
+//   --mic-device default     název ALSA zařízení mikrofonu (mono vstup)
+//   --room-out-device default  název ALSA zařízení sluchátek (stereo výstup, jiný
+//                             jack než --device/--channels použité jinde v programu)
 // ======================================================================
 
 // ---- NASTAVENÍ NATVRDO ----
@@ -67,6 +80,11 @@ bool netTest = false;
 bool receiveMode = false;
 int udpPort = PS150.Core.Network.NetworkDefaults.Port;
 int delayMs = 80;   // na WiFi je 80-100 ms rozumné; na kabelu stačí 20-30 (--delay)
+bool roomMode = false;                  // krok122
+bool roomDry = false;                   // krok124: diagnostika - vynechá RoomSimulator, mikrofon jde rovnou do sluchátek
+bool roomRt = false;                    // krok127: pokus o skutečné real-time plánování (SCHED_FIFO) zvukového vlákna
+string micDevice = "default";           // krok122
+string roomOutDevice = "default";       // krok122
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -83,6 +101,11 @@ for (int i = 0; i < args.Length; i++)
         case "--receive": receiveMode = true; break;
         case "--port" when i + 1 < args.Length: udpPort = int.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--delay" when i + 1 < args.Length: delayMs = int.Parse(args[++i], CultureInfo.InvariantCulture); break;
+        case "--room": roomMode = true; break;                                              // krok122
+        case "--dry": roomDry = true; break;                                                // krok124
+        case "--rt": roomRt = true; break;                                                  // krok127
+        case "--mic-device" when i + 1 < args.Length: micDevice = args[++i]; break;         // krok122
+        case "--room-out-device" when i + 1 < args.Length: roomOutDevice = args[++i]; break; // krok122
         default:
             Console.WriteLine($"Neznámý parametr: {args[i]}");
             return 1;
@@ -102,6 +125,11 @@ if (netTest)
 {
     RunNetTest(sampleRate);
     return 0;
+}
+
+if (roomMode)   // krok122: samostatná zařízení (mikrofon + sluchátka), hlavní 6kanálová karta se tu vůbec neotevírá
+{
+    return RunRoom(sampleRate, latencyMs, micDevice, roomOutDevice, roomDry, roomRt);
 }
 
 string[] channelNames =
@@ -486,6 +514,236 @@ static void RunSelfTest(int sampleRate, double crossoverHz)
     }
 }
 
+// krok122: Hall/Room efekt - živý mikrofon -> RoomSimulator -> sluchátka (stereo).
+// Mikrofon je mono (1 kanál), sluchátkový výstup jde na SAMOSTATNÉ stereo
+// zařízení (typicky jiný jack, než používá hlavní 5.1 výstup výhybky/mixéru
+// výš) - viz --mic-device a --room-out-device. Ovládání: čísla 1-8 vyberou
+// parametr (viz names níž), Nahoru/Dolů ho mění, Q/Esc = konec.
+// krok127: viz třída RtScheduling na konci souboru (u ReceiverState/ToneState/
+// RoomState) - skutečné SCHED_FIFO pro zvukové vlákno. Je schválně AŽ na konci,
+// ne tady - vložit sem samostatnou deklaraci třídy by předčasně ukončilo
+// "top-level" blok, jehož součástí jsou tyhle funkce (RunSelfTest, RunRoom,
+// RunReceiver...), a všechno za ní by přestalo jít přeložit (CS8803).
+static int RunRoom(int sampleRate, int latencyMs, string micDevice, string outDevice, bool dry = false, bool rt = false)
+{
+    AlsaInput mic;
+    try
+    {
+        mic = new AlsaInput(micDevice, 1, sampleRate, latencyMs);
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Mikrofon se nepodařilo otevřít ({micDevice}): {ex.Message}");
+        Console.WriteLine("Zkuste --mic-device hw:0,0 (nebo jiné číslo karty/zařízení podle 'arecord -L').");
+        return 6;
+    }
+
+    AlsaOutput headphones;
+    try
+    {
+        headphones = new AlsaOutput(outDevice, 2, sampleRate, latencyMs);
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Sluchátkový výstup se nepodařilo otevřít ({outDevice}): {ex.Message}");
+        mic.Dispose();
+        return 7;
+    }
+
+    Console.WriteLine($"Mikrofon:   {mic.DeviceName}, {mic.SampleRate} Hz, formát {mic.FormatName}");
+    Console.WriteLine($"Sluchátka:  {headphones.DeviceName}, {headphones.SampleRate} Hz, formát {headphones.FormatName}");
+    if (dry) Console.WriteLine("Režim --dry: RoomSimulator je vypnutý, mikrofon jde rovnou do sluchátek (jen pro měření zpoždění).");
+
+    var room = new RoomSimulator(sampleRate);
+    var state = new RoomState
+    {
+        PreDelayMs = 24.0,
+        RoomSize01 = 0.72,
+        DecaySeconds = 2.4,
+        Diffusion01 = 0.85,
+        HfDamping01 = 0.60,
+        EarlyReflections01 = 0.35,
+        Width01 = 0.70,
+        Mix01 = 0.45
+    };
+
+    bool running = true;
+    string? audioError = null;
+    string? rtStatus = null;   // krok127: výsledek pokusu o SCHED_FIFO, nastaví samo zvukové vlákno
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; running = false; };
+
+    var audioThread = new Thread(() =>
+    {
+        try
+        {
+            // krok127: SCHED_FIFO musí nastavit vlákno samo na sebe (na Linuxu
+            // sched_setscheduler(0, ...) znamená "volající vlákno", ne celý
+            // proces - viz komentář u RtScheduling) - proto je to tady, ne v
+            // hlavním vlákně před Start().
+            rtStatus = rt ? RtScheduling.TryEnableRealtime() : string.Empty;
+
+            const int blockFrames = 256;
+            var inBlock = new float[blockFrames];          // mikrofon, mono
+            var outBlock = new float[blockFrames * 2];      // sluchátka, stereo
+
+            while (running)
+            {
+                // parametry se čtou vždy znovu na začátku bloku (~5 ms při 48 kHz) -
+                // drahou přestavbu bufferů (PreD/Size) dělá RoomSimulator sám, jen
+                // když se opravdu změnily, viz RebuildIfNeeded.
+                room.PreDelayMs = state.PreDelayMs;
+                room.RoomSize01 = state.RoomSize01;
+                room.DecaySeconds = state.DecaySeconds;
+                room.Diffusion01 = state.Diffusion01;
+                room.HfDamping01 = state.HfDamping01;
+                room.EarlyReflections01 = state.EarlyReflections01;
+                room.Width01 = state.Width01;
+                room.Mix01 = state.Mix01;
+
+                mic.Read(inBlock);
+
+                // krok123: VU metr vstupu - ukáže, jestli mikrofon vůbec něco posílá
+                // (ticho/moc potichu/klip), nezávisle na tom, jak zní RoomSimulator -
+                // stejný princip "špička s pomalým poklesem" jako st.PeakIn v RunReceiver výš.
+                float blockPeak = 0f;
+                for (int i = 0; i < blockFrames; i++)
+                {
+                    float a = Math.Abs(inBlock[i]);
+                    if (a > blockPeak) blockPeak = a;
+                }
+                state.PeakIn = Math.Max(blockPeak, state.PeakIn * 0.95);
+
+                if (dry)
+                {
+                    // krok124: bez RoomSimulatoru - čistě na porovnání zpoždění
+                    for (int i = 0; i < blockFrames; i++)
+                    {
+                        outBlock[i * 2] = inBlock[i];
+                        outBlock[i * 2 + 1] = inBlock[i];
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < blockFrames; i++)
+                    {
+                        room.Process(inBlock[i], out float left, out float right);
+                        outBlock[i * 2] = left;
+                        outBlock[i * 2 + 1] = right;
+                    }
+                }
+
+                headphones.Write(outBlock);
+            }
+        }
+        catch (Exception ex)
+        {
+            audioError = ex.Message;
+            running = false;
+        }
+    })
+    {
+        IsBackground = true,
+        Priority = ThreadPriority.Highest
+    };
+
+    audioThread.Start();
+
+    if (rt)
+    {
+        // krok127: počkej na výsledek z audio vlákna, než začneme psát stavový
+        // řádek přes '\r' - jinak by se to hlášení zamíchalo doprostřed.
+        var rtWait = System.Diagnostics.Stopwatch.StartNew();
+        while (rtStatus == null && rtWait.ElapsedMilliseconds < 1000) Thread.Sleep(5);
+        if (!string.IsNullOrEmpty(rtStatus)) Console.WriteLine(rtStatus);
+    }
+
+    string[] names = { "PreD (ms)", "Size (%)", "RT60 (s)", "Dif (%)", "HFtl (%)", "ErOd (%)", "Šíř (%)", "Mix (%)" };
+    int selected = 0;
+
+    Console.WriteLine();
+    Console.WriteLine("1-8 = výběr parametru, Nahoru/Dolů = změna, Q/Esc = konec");
+
+    while (running)
+    {
+        PrintRoomStatus(names, selected, state, mic, headphones);
+
+        if (!Console.KeyAvailable)
+        {
+            Thread.Sleep(30);
+            continue;
+        }
+
+        ConsoleKeyInfo key = Console.ReadKey(true);
+        switch (key.Key)
+        {
+            case ConsoleKey.Q:
+            case ConsoleKey.Escape:
+                running = false;
+                break;
+
+            case ConsoleKey.UpArrow:
+                AdjustRoomParameter(state, selected, +1);
+                break;
+
+            case ConsoleKey.DownArrow:
+                AdjustRoomParameter(state, selected, -1);
+                break;
+
+            default:
+                if (key.KeyChar >= '1' && key.KeyChar <= '8')
+                {
+                    selected = key.KeyChar - '1';
+                }
+                break;
+        }
+    }
+
+    Console.WriteLine();
+    running = false;
+    audioThread.Join(2000);
+
+    int micUnderruns = mic.UnderrunCount;
+    int outUnderruns = headphones.UnderrunCount;
+    mic.Dispose();
+    headphones.Dispose();
+
+    if (audioError != null)
+    {
+        Console.WriteLine($"Chyba zvukového vlákna: {audioError}");
+        return 8;
+    }
+
+    Console.WriteLine($"Hotovo. Výpadky mikrofonu: {micUnderruns}, výpadky sluchátek: {outUnderruns}.");
+    return 0;
+}
+
+static void AdjustRoomParameter(RoomState state, int selected, int direction)
+{
+    switch (selected)
+    {
+        case 0: state.PreDelayMs = Math.Clamp(state.PreDelayMs + direction * 2.0, 0.0, 100.0); break;
+        case 1: state.RoomSize01 = Math.Clamp(state.RoomSize01 + direction * 0.05, 0.0, 1.0); break;
+        case 2: state.DecaySeconds = Math.Clamp(state.DecaySeconds + direction * 0.1, 0.1, 10.0); break;
+        case 3: state.Diffusion01 = Math.Clamp(state.Diffusion01 + direction * 0.05, 0.0, 1.0); break;
+        case 4: state.HfDamping01 = Math.Clamp(state.HfDamping01 + direction * 0.05, 0.0, 1.0); break;
+        case 5: state.EarlyReflections01 = Math.Clamp(state.EarlyReflections01 + direction * 0.05, 0.0, 1.0); break;
+        case 6: state.Width01 = Math.Clamp(state.Width01 + direction * 0.05, 0.0, 1.0); break;
+        case 7: state.Mix01 = Math.Clamp(state.Mix01 + direction * 0.05, 0.0, 1.0); break;
+    }
+}
+
+static void PrintRoomStatus(string[] names, int selected, RoomState s, AlsaInput mic, AlsaOutput headphones)
+{
+    // krok123: VU metr vstupu v dB (špička s pomalým poklesem, viz RunRoom) -
+    // "-inf" při naprostém tichu (PeakIn == 0), ať log(0) nespadne/nevypíše divnou hodnotu.
+    string dbInText = s.PeakIn > 1e-6 ? $"{20.0 * Math.Log10(s.PeakIn),6:F1}dB" : "  -inf dB";
+    string clipMark = s.PeakIn >= 0.999 ? " KLIP!" : "      ";
+
+    Console.Write($"\r  [{names[selected],-9}]  Mikrofon {dbInText}{clipMark}  PreD {s.PreDelayMs,4:F0}  Size {s.RoomSize01 * 100,4:F0}  RT60 {s.DecaySeconds,4:F1}  " +
+                  $"Dif {s.Diffusion01 * 100,4:F0}  HFtl {s.HfDamping01 * 100,4:F0}  ErOd {s.EarlyReflections01 * 100,4:F0}  " +
+                  $"Šíř {s.Width01 * 100,4:F0}  Mix {s.Mix01 * 100,4:F0}  underrun mic/sluch. {mic.UnderrunCount}/{headphones.UnderrunCount}   ");
+}
+
 // Virtuální externí zvukovka: zvuk z PC přichází po síti (UDP), jitter buffer ho
 // srovná do pravidelného toku, výhybka ho rozdělí a jde do karty:
 //   výšky L/P -> kanály 0,1   hloubky L/P -> kanály 2,3   (střed zatím nic)
@@ -783,4 +1041,85 @@ sealed class ToneState
     public double SweepFreqHz;
     public double CrossoverHz;
     public double Gain;
+}
+
+// krok122: stav Hall/Room formuláře, sdílený mezi klávesnicí (hlavní vlákno) a
+// zvukovým vláknem (RunRoom) - viz komentář u ReceiverState/ToneState výš
+// (double čtení/zápis je na 64bitových systémech nedělitelné, zámky nejsou potřeba).
+sealed class RoomState
+{
+    public double PreDelayMs;
+    public double RoomSize01;
+    public double DecaySeconds;
+    public double Diffusion01;
+    public double HfDamping01;
+    public double EarlyReflections01;
+    public double Width01;
+    public double Mix01;
+    public double PeakIn;   // krok123: VU metr vstupu mikrofonu, viz RunRoom
+}
+
+// krok127: skutečné real-time plánování (SCHED_FIFO) pro zvukové vlákno.
+// .NET Thread.Priority = Highest na Linuxu mění jen "nice" hodnotu v rámci
+// běžného plánovače (SCHED_OTHER) - nejde o skutečnou RT třídu, jen o
+// přednost mezi rovnocennými vlákny. SCHED_FIFO dá vláknu přednost před
+// VŠÍM, co RT třídu nemá (včetně Cinnamonu/kompozitoru) - proto to teď
+// zkoušíme právě kvůli otázce "co udělá spuštěný Cinnamon vedle zvuku".
+//
+// Bez práv (root, nebo rtprio limit v /etc/security/limits.d/) sched_setscheduler
+// selže s EPERM - to je normální a bezpečně to ohlásíme, program běží dál
+// jen s normálním plánováním.
+//
+// Schválně je tahle třída AŽ TADY, na konci souboru, u ostatních opravdových
+// deklarací tříd (ReceiverState/ToneState/RoomState výš) - ne mezi RunSelfTest
+// a RunRoom, kde byla původně. Tenhle soubor totiž nemá top-level příkazy jen
+// na začátku: RunSelfTest, RunRoom, RunReceiver, PrintRoomStatus a spol. jsou
+// ve skutečnosti LOKÁLNÍ FUNKCE téhož "top-level" bloku (celý soubor od usingů
+// je jedno tělo Main) - a lokální funkce musí být souvislé. Vložená samostatná
+// deklarace třídy uprostřed by tenhle blok předčasně ukončila a všechno za ní
+// by přestalo jít přeložit (CS8803 - přesně tahle chyba nás na to upozornila).
+static class RtScheduling
+{
+    private const int SCHED_FIFO = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct sched_param
+    {
+        public int sched_priority;
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int sched_setscheduler(int pid, int policy, ref sched_param param);
+
+    [DllImport("libc")]
+    private static extern int sched_get_priority_max(int policy);
+
+    /// <summary>
+    /// Zkusí nastavit SCHED_FIFO pro AKTUÁLNÍ vlákno - musí se volat přímo
+    /// z toho vlákna, které má real-time běžet (na Linuxu pid=0 ve
+    /// sched_setscheduler znamená "volající vlákno", protože tam je každé
+    /// vlákno procesu svůj vlastní plánovatelný úkol, ne jen POSIX proces
+    /// jako celek). Vrací text pro vypsání na konzoli - úspěch i neúspěch.
+    /// </summary>
+    public static string TryEnableRealtime(int priorityPercent = 80)
+    {
+        if (!OperatingSystem.IsLinux())
+            return "RT plánování (SCHED_FIFO) je jen na Linuxu - přeskočeno.";
+
+        int max = sched_get_priority_max(SCHED_FIFO);
+        if (max < 0)
+            return "RT: sched_get_priority_max selhalo, zůstáváme u normálního plánování.";
+
+        int priority = Math.Clamp((int)Math.Round(max * priorityPercent / 100.0), 1, max);
+        var param = new sched_param { sched_priority = priority };
+
+        int rc = sched_setscheduler(0, SCHED_FIFO, ref param);
+        if (rc == 0)
+            return $"RT: SCHED_FIFO zapnuto, priorita {priority}/{max}.";
+
+        int err = Marshal.GetLastPInvokeError();
+        return $"RT: SCHED_FIFO se NEPODAŘILO zapnout (chyba errno={err} - nejspíš chybí rtprio limit, " +
+               "viz 'ulimit -r' a /etc/security/limits.d/, po úpravě nutné nové přihlášení). " +
+               "Pokračuje se s normálním plánováním (SCHED_OTHER).";
+    }
 }
