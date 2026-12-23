@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+C:/projekty_C/PS150/PS150.Esp32/build/CMakeFiles/bootloader
+C:/projekty_C/PS150/PS150.Esp32/build/CMakeFiles/bootloader.rule
+C:/projekty_C/PS150/PS150.Esp32/build/CMakeFiles/bootloader-complete.rule
+C:/projekty_C/PS150/PS150.Esp32/build/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+C:/projekty_C/PS150/PS150.Esp32/build/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+C:/projekty_C/PS150/PS150.Esp32/build/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+C:/projekty_C/PS150/PS150.Esp32/build/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+C:/projekty_C/PS150/PS150.Esp32/build/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+C:/projekty_C/PS150/PS150.Esp32/build/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+C:/projekty_C/PS150/PS150.Esp32/build/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule
