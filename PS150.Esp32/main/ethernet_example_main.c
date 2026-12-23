@@ -289,6 +289,18 @@ void app_main(void)
     // default esp-netif configuration parameters.
     esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();
     esp_netif_t *eth_netif = esp_netif_new(&cfg);
+
+    ESP_ERROR_CHECK(esp_netif_dhcpc_stop(eth_netif));
+
+    //Přechod z DHCP na statickou IP
+    esp_netif_ip_info_t ip_info;
+    IP4_ADDR(&ip_info.ip,      192, 168, 150, 10);   // podle konkrétního ESP32 uzlu (10, 11, ...)
+    IP4_ADDR(&ip_info.gw,      192, 168, 150, 10);   // gateway nepotřebuješ, dej stejnou jako IP
+    IP4_ADDR(&ip_info.netmask, 255, 255, 255, 0);
+    ESP_ERROR_CHECK(esp_netif_set_ip_info(eth_netif, &ip_info));
+
+
+
     esp_eth_netif_glue_handle_t eth_netif_glue = esp_eth_new_netif_glue(eth_handle);
     // Attach Ethernet driver to TCP/IP stack
     ESP_ERROR_CHECK(esp_netif_attach(eth_netif, eth_netif_glue));
