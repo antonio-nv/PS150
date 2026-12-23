@@ -1,2 +1,3 @@
-idf_component_register(SRCS "PS150.Esp32.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(SRCS "ethernet_example_main.c"
+                       PRIV_REQUIRES esp_netif esp_eth
+                       INCLUDE_DIRS ".")

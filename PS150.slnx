@@ -2,9 +2,12 @@
   <Folder Name="/PS150.Esp32/">
     <File Path="PS150.Esp32/CMakeLists.txt" />
     <File Path="PS150.Esp32/sdkconfig" />
+    <File Path="PS150.Esp32/sdkconfig.defaults" />
   </Folder>
   <Folder Name="/PS150.Esp32/main/">
     <File Path="PS150.Esp32/main/CMakeLists.txt" />
+    <File Path="PS150.Esp32/main/ethernet_example_main.c" />
+    <File Path="PS150.Esp32/main/Kconfig.projbuild" />
     <File Path="PS150.Esp32/main/PS150.Esp32.c" />
   </Folder>
   <Folder Name="/Solution Items/" />
