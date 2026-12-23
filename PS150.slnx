@@ -1,4 +1,12 @@
 <Solution>
+  <Folder Name="/PS150.Esp32/">
+    <File Path="PS150.Esp32/CMakeLists.txt" />
+    <File Path="PS150.Esp32/sdkconfig" />
+  </Folder>
+  <Folder Name="/PS150.Esp32/main/">
+    <File Path="PS150.Esp32/main/CMakeLists.txt" />
+    <File Path="PS150.Esp32/main/PS150.Esp32.c" />
+  </Folder>
   <Folder Name="/Solution Items/" />
   <Project Path="PS150.Analyzer/PS150.Analyzer.csproj" Id="0b0b8d61-855b-4aa2-8c08-f76be86836bc" />
   <Project Path="PS150.Asrock/PS150.Asrock.csproj" />
