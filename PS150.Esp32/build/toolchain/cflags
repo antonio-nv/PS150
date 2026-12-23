@@ -1,5 +1,0 @@
--mabi=ilp32f
--march=rv32imafcb_zicsr_zifencei_zaamo_zalrsc_xesploop_xespv
--mtune=esp-base
-"-specs=C:/projekty_C/PS150/PS150.Esp32/build/specs/picolibc.specs"
--D__PICOLIBC_ERRNO_FUNCTION=__errno
