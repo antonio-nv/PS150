@@ -14,7 +14,9 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "lwip/ip4_addr.h"
 #include "sdkconfig.h"
+
 
 static const char *TAG = "eth_basic_example";
 
