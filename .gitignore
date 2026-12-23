@@ -365,3 +365,7 @@ fotky/
 
 # Cizí dokumentace (datasheety apod.) - z licenčních důvodů nezveřejňovat
 /dokumentace-neverejna/
+
+# Vykompilovaný smetí pro nahrání do ESP32
+build/
+managed_components/
