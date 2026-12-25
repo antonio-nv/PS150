@@ -14,11 +14,407 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "esp_timer.h"
+#include "driver/gpio.h"
+#include "driver/sdm.h"
 #include "lwip/ip4_addr.h"
+#include "lwip/sockets.h"
 #include "sdkconfig.h"
-
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 
 static const char *TAG = "eth_basic_example";
+
+#define DAC_MSB_GPIO          6
+#define DAC_LSB_GPIO          2
+#define SDM_SAMPLE_RATE_HZ    1000000   // vnitřní modulační kmitočet SDM (1 MHz)
+#define AUDIO_SAMPLE_RATE_HZ   11025      // jak často aktualizujeme hodnotu (perioda přesně 20us)
+#define SAWTOOTH_FREQ_HZ      500
+#define PROTO_MAGIC    0xA5
+#define PROTO_VERSION  1
+#define MY_NODE_ID     1
+#define UDP_PORT 3333
+#define AUDIO_PRIME_THRESHOLD 512   // ctvrtina bufferu, ~46ms pri 11025Hz - rezerva pred startem/restartem
+
+// Pořadí přesně podle fyzického headeru: levý sloupec shora dolů, pak pravý sloupec shora dolů
+static const int gpio_test_pins[] = {
+    54, 19, 18, 17, 16, 15, 14, 6, 5, 4, 3, 2, 8, 7, 24, 25,
+    20, 21, 22, 23, 26, 27, 32, 33, 46, 47, 48
+};
+
+// Seznam vstupů ke čtení - stejné pořadí jako test výstupů,
+// bez GPIO24/25 (rezervováno na displej) a bez GPIO46/47/48 (nižší napěťová doména VDD_HP_3)
+static const int gpio_input_pins[] = {
+    54, 19, 18, 17, 16, 15, 14, 6, 5, 4, 3, 2, 8, 7,
+    20, 21, 22, 23, 26, 27, 32, 33
+};
+
+// --- Protokol ESP32 <-> CPU ---
+typedef enum {
+    MSG_HANDSHAKE = 0,
+    MSG_HEARTBEAT = 1,
+    MSG_AUDIO     = 2,
+    MSG_TIMESYNC  = 3,
+} msg_type_t;
+
+typedef enum {
+    NODE_TYPE_ESP32_PERIPHERAL = 0,
+    NODE_TYPE_PS150_WINDOWS    = 1,
+    NODE_TYPE_PS150_RASPI      = 2,
+    NODE_TYPE_PS150_CM5        = 3,
+} node_type_t;
+
+typedef struct {
+    uint8_t  magic;
+    uint8_t  version;
+    uint8_t  msg_type;
+    uint8_t  node_id;
+    uint32_t seq;
+} __attribute__((packed)) packet_header_t;
+
+typedef struct {
+    uint8_t  node_id;
+    uint8_t  node_type;
+    uint8_t  has_audio_dac;
+    uint8_t  dac_bit_depth;
+    uint32_t sample_rate_hz;
+    uint8_t  num_gpio_inputs;
+    uint8_t  num_gpio_outputs;
+    uint8_t  diag_status;
+} __attribute__((packed)) node_capabilities_t;
+
+
+
+static const node_capabilities_t my_capabilities = {
+    .node_id          = MY_NODE_ID,
+    .node_type        = NODE_TYPE_ESP32_PERIPHERAL,
+    .has_audio_dac    = 0,
+    .dac_bit_depth    = 0,
+    .sample_rate_hz   = 0,
+    .num_gpio_inputs  = 22,
+    .num_gpio_outputs = 27,
+    .diag_status      = 0,
+};
+
+#define AUDIO_RINGBUF_SIZE 2048   // stereo páry, mocnina dvou kvůli masce indexu
+
+typedef struct {
+    int8_t left;
+    int8_t right;
+} audio_sample_t;
+
+static audio_sample_t audio_ringbuf[AUDIO_RINGBUF_SIZE];
+static volatile uint32_t audio_head = 0;   // zapisuje protocol_task (příjem UDP)
+static volatile uint32_t audio_tail = 0;   // čte timer callback (přehrávání)
+
+static sdm_channel_handle_t sdm_left  = NULL;  // GPIO2
+static sdm_channel_handle_t sdm_right = NULL;  // GPIO6
+static esp_timer_handle_t audio_playback_timer = NULL;
+static volatile bool audio_primed = false;
+
+// Mereni skutecneho taktu prehravaciho timeru - diagnostika periodickych vypadku
+static volatile int64_t last_callback_time_us = 0;
+static volatile int64_t max_callback_gap_us = 0;
+
+static IRAM_ATTR void audio_playback_timer_callback(void *arg)
+{
+    int64_t now = esp_timer_get_time();
+    if (last_callback_time_us != 0) {
+        int64_t gap = now - last_callback_time_us;
+        if (gap > max_callback_gap_us) {
+            max_callback_gap_us = gap;
+        }
+    }
+    last_callback_time_us = now;
+
+    uint32_t available = (audio_head - audio_tail) & (AUDIO_RINGBUF_SIZE - 1);
+
+    if (!audio_primed) {
+        if (available >= AUDIO_PRIME_THRESHOLD) {
+            audio_primed = true;   // nabuffrovano dost rezervy, muzeme zacit/pokracovat
+        } else {
+            return;                // jeste pockame, drzime ticho
+        }
+    }
+
+    if (audio_tail != audio_head) {
+        audio_sample_t s = audio_ringbuf[audio_tail & (AUDIO_RINGBUF_SIZE - 1)];
+        audio_tail++;
+        sdm_channel_set_pulse_density(sdm_left,  s.left);
+        sdm_channel_set_pulse_density(sdm_right, s.right);
+    } else {
+        audio_primed = false;      // uplne vycerpano -> znovu pockat na rezervu
+    }
+}
+
+static void audio_playback_init(void)
+{
+    sdm_config_t cfg_left  = { .clk_src = SDM_CLK_SRC_DEFAULT, .sample_rate_hz = SDM_SAMPLE_RATE_HZ, .gpio_num = DAC_LSB_GPIO };  // GPIO2 = levý
+    ESP_ERROR_CHECK(sdm_new_channel(&cfg_left, &sdm_left));
+    ESP_ERROR_CHECK(sdm_channel_enable(sdm_left));
+
+    sdm_config_t cfg_right = { .clk_src = SDM_CLK_SRC_DEFAULT, .sample_rate_hz = SDM_SAMPLE_RATE_HZ, .gpio_num = DAC_MSB_GPIO };  // GPIO6 = pravý
+    ESP_ERROR_CHECK(sdm_new_channel(&cfg_right, &sdm_right));
+    ESP_ERROR_CHECK(sdm_channel_enable(sdm_right));
+
+    const esp_timer_create_args_t timer_args = { .callback = &audio_playback_timer_callback, .name = "audio_playback" };
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &audio_playback_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(audio_playback_timer, 1000000 / AUDIO_SAMPLE_RATE_HZ));
+}
+
+
+static void protocol_task(void *pvParameters)
+{
+    char rx_buffer[512];
+    struct sockaddr_in dest_addr = {
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_family = AF_INET,
+        .sin_port = htons(UDP_PORT),
+    };
+
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    bind(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+    ESP_LOGI(TAG, "Protokol server naslouchá na portu %d", UDP_PORT);
+
+    while (1) {
+        struct sockaddr_in source_addr;
+        socklen_t socklen = sizeof(source_addr);
+        int len = recvfrom(sock, rx_buffer, sizeof(rx_buffer) - 1, 0,
+                            (struct sockaddr *)&source_addr, &socklen);
+
+        if (len < (int)sizeof(packet_header_t)) {
+            continue;
+        }
+
+        packet_header_t *hdr = (packet_header_t *)rx_buffer;
+        if (hdr->magic != PROTO_MAGIC) {
+            continue;
+        }
+
+        switch (hdr->msg_type) {
+            case MSG_HANDSHAKE: {
+                ESP_LOGI(TAG, "Prijat HANDSHAKE od node_id=%d", hdr->node_id);
+                uint8_t tx_buffer[sizeof(packet_header_t) + sizeof(node_capabilities_t)];
+                packet_header_t tx_hdr = {
+                    .magic = PROTO_MAGIC, .version = PROTO_VERSION,
+                    .msg_type = MSG_HANDSHAKE, .node_id = MY_NODE_ID, .seq = hdr->seq,
+                };
+                memcpy(tx_buffer, &tx_hdr, sizeof(tx_hdr));
+                memcpy(tx_buffer + sizeof(tx_hdr), &my_capabilities, sizeof(my_capabilities));
+                sendto(sock, tx_buffer, sizeof(tx_buffer), 0, (struct sockaddr *)&source_addr, socklen);
+                break;
+            }
+            case MSG_HEARTBEAT: {
+                uint8_t tx_buffer[sizeof(packet_header_t) + 1];
+                packet_header_t tx_hdr = {
+                    .magic = PROTO_MAGIC, .version = PROTO_VERSION,
+                    .msg_type = MSG_HEARTBEAT, .node_id = MY_NODE_ID, .seq = hdr->seq,
+                };
+                memcpy(tx_buffer, &tx_hdr, sizeof(tx_hdr));
+                tx_buffer[sizeof(tx_hdr)] = 0; // diag_status = OK
+                sendto(sock, tx_buffer, sizeof(tx_buffer), 0, (struct sockaddr *)&source_addr, socklen);
+                break;
+            }
+            case MSG_AUDIO: {
+                static int audio_pkt_count = 0;
+                static uint32_t last_audio_seq = 0;
+                static bool have_last_seq = false;
+
+                audio_pkt_count++;
+
+                if (have_last_seq && hdr->seq != last_audio_seq + 1) {
+                    ESP_LOGW(TAG, "MSG_AUDIO: VYPADEK! ocekavano seq=%u, prislo seq=%u (chybi %u paketu)",
+                             (unsigned)(last_audio_seq + 1), (unsigned)hdr->seq, (unsigned)(hdr->seq - (last_audio_seq + 1)));
+                }
+                last_audio_seq = hdr->seq;
+                have_last_seq = true;
+
+                if (audio_pkt_count % 50 == 1) {
+                    ESP_LOGI(TAG, "MSG_AUDIO #%d, payload=%d bajtu, max_mezera_timeru=%lld us",
+                             audio_pkt_count, len - (int)sizeof(packet_header_t), (long long)max_callback_gap_us);
+                }
+
+                int payload_len = len - sizeof(packet_header_t);
+                const int8_t *payload = (const int8_t *)(rx_buffer + sizeof(packet_header_t));
+                int num_pairs = payload_len / 2;
+
+                for (int i = 0; i < num_pairs; i++) {
+                    uint32_t next_head = (audio_head + 1) & (AUDIO_RINGBUF_SIZE - 1);
+                    if (next_head == (audio_tail & (AUDIO_RINGBUF_SIZE - 1))) break; // buffer plný -> zahodit zbytek
+                    audio_ringbuf[audio_head & (AUDIO_RINGBUF_SIZE - 1)].left  = payload[i*2 + 0];
+                    audio_ringbuf[audio_head & (AUDIO_RINGBUF_SIZE - 1)].right = payload[i*2 + 1];
+                    audio_head++;
+                }
+                break;
+            }
+            default:
+                ESP_LOGW(TAG, "Neznámý typ zprávy: %d", hdr->msg_type);
+                break;
+        }
+    }
+}
+
+
+
+static sdm_channel_handle_t sdm_msb = NULL;
+static sdm_channel_handle_t sdm_lsb = NULL;
+static esp_timer_handle_t dds_timer = NULL;
+
+static volatile uint32_t phase = 0;
+static uint32_t phase_increment;
+
+#define BATTERY_ADC_UNIT     ADC_UNIT_1
+#define BATTERY_ADC_CHANNEL  ADC_CHANNEL_4   // GPIO20
+#define BATTERY_ADC_ATTEN    ADC_ATTEN_DB_12 // plný rozsah 0-3300 mV
+#define BATTERY_ADC_SAMPLES  64
+
+static void IRAM_ATTR dds_timer_callback(void *arg)
+{
+    phase += phase_increment;   // 32bitový akumulátor - přetečení samo vytvoří pilu
+
+    uint16_t value16 = (uint16_t)(phase >> 16);  // horních 16 bitů = efektivní 16bitová amplituda
+
+    uint8_t msb_byte = (uint8_t)(value16 >> 8);
+    uint8_t lsb_byte = (uint8_t)(value16 & 0xFF);
+
+    sdm_channel_set_pulse_density(sdm_msb, (int8_t)(msb_byte - 128));
+    sdm_channel_set_pulse_density(sdm_lsb, (int8_t)(lsb_byte - 128));
+}
+
+static void sawtooth16_init(void)
+{
+    sdm_config_t cfg_msb = {
+        .clk_src = SDM_CLK_SRC_DEFAULT,
+        .sample_rate_hz = SDM_SAMPLE_RATE_HZ,
+        .gpio_num = DAC_MSB_GPIO,
+    };
+    ESP_ERROR_CHECK(sdm_new_channel(&cfg_msb, &sdm_msb));
+    ESP_ERROR_CHECK(sdm_channel_enable(sdm_msb));
+
+    sdm_config_t cfg_lsb = {
+        .clk_src = SDM_CLK_SRC_DEFAULT,
+        .sample_rate_hz = SDM_SAMPLE_RATE_HZ,
+        .gpio_num = DAC_LSB_GPIO,
+    };
+    ESP_ERROR_CHECK(sdm_new_channel(&cfg_lsb, &sdm_lsb));
+    ESP_ERROR_CHECK(sdm_channel_enable(sdm_lsb));
+
+    // DDS: phase_increment = pozadovany_kmitocet * 2^32 / vzorkovaci_kmitocet
+    phase_increment = (uint32_t)(((uint64_t)SAWTOOTH_FREQ_HZ << 32) / AUDIO_SAMPLE_RATE_HZ);
+
+    const esp_timer_create_args_t timer_args = {
+        .callback = &dds_timer_callback,
+        .name = "sawtooth16_dds",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &dds_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(dds_timer, 1000000 / AUDIO_SAMPLE_RATE_HZ)); // 20 us
+}
+
+
+static void adc_battery_test_task(void *pvParameters)
+{
+    adc_oneshot_unit_handle_t adc_handle;
+    adc_oneshot_unit_init_cfg_t init_cfg = {
+        .unit_id = BATTERY_ADC_UNIT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_cfg, &adc_handle));
+
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = BATTERY_ADC_ATTEN,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, BATTERY_ADC_CHANNEL, &chan_cfg));
+
+    adc_cali_handle_t cali_handle = NULL;
+    adc_cali_curve_fitting_config_t cali_cfg = {
+        .unit_id = BATTERY_ADC_UNIT,
+        .chan = BATTERY_ADC_CHANNEL,
+        .atten = BATTERY_ADC_ATTEN,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    esp_err_t cali_ok = adc_cali_create_scheme_curve_fitting(&cali_cfg, &cali_handle);
+
+    while (1) {
+        int raw_sum = 0;
+        for (int i = 0; i < BATTERY_ADC_SAMPLES; i++) {
+            int raw;
+            ESP_ERROR_CHECK(adc_oneshot_read(adc_handle, BATTERY_ADC_CHANNEL, &raw));
+            raw_sum += raw;
+        }
+        int raw_avg = raw_sum / BATTERY_ADC_SAMPLES;
+
+        if (cali_ok == ESP_OK) {
+            int voltage_mv = 0;
+            ESP_ERROR_CHECK(adc_cali_raw_to_voltage(cali_handle, raw_avg, &voltage_mv));
+            ESP_LOGI(TAG, "GPIO20 ADC: raw=%d, napeti=%d mV", raw_avg, voltage_mv);
+        } else {
+            ESP_LOGI(TAG, "GPIO20 ADC: raw=%d (bez kalibrace)", raw_avg);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+
+
+static void gpio_blink_test_task(void *pvParameters)
+{
+    const int num_pins = sizeof(gpio_test_pins) / sizeof(gpio_test_pins[0]);
+
+    while (1) {
+        for (int i = 0; i < num_pins; i++) {
+            int pin = gpio_test_pins[i];
+            ESP_LOGI(TAG, "=== Testuji GPIO%d ===", pin);
+
+            gpio_reset_pin(pin);
+            gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+
+            for (int blink = 0; blink < 4; blink++) {
+                gpio_set_level(pin, 1);
+                vTaskDelay(pdMS_TO_TICKS(1000)); // 1s nahoře
+                gpio_set_level(pin, 0);
+                vTaskDelay(pdMS_TO_TICKS(1000)); // 1s dole -> perioda 2s = 0,5Hz
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(500)); // krátká pauza před dalším pinem
+        }
+        ESP_LOGI(TAG, "=== Konec cyklu, začínám znovu od začátku ===");
+    }
+}
+
+
+
+
+static void gpio_input_test_task(void *pvParameters)
+{
+    const int num_pins = sizeof(gpio_input_pins) / sizeof(gpio_input_pins[0]);
+
+    // Všechny piny jako vstup s interním pull-downem -
+    // nezapojený pin se tak čte bezpečně jako 0, místo náhodného "plovoucího" stavu
+    for (int i = 0; i < num_pins; i++) {
+        gpio_reset_pin(gpio_input_pins[i]);
+        gpio_set_direction(gpio_input_pins[i], GPIO_MODE_INPUT);
+        gpio_set_pull_mode(gpio_input_pins[i], GPIO_PULLDOWN_ONLY);
+    }
+
+    char line[512];
+
+    while (1) {
+        int pos = 0;
+        for (int i = 0; i < num_pins; i++) {
+            int level = gpio_get_level(gpio_input_pins[i]);
+            pos += snprintf(line + pos, sizeof(line) - pos, "%d %c%s",
+                             gpio_input_pins[i],
+                             level ? 'I' : '0',
+                             (i < num_pins - 1) ? ", " : "");
+        }
+        ESP_LOGI(TAG, "%s", line);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+
 
 #if CONFIG_EXAMPLE_ETH_PHY_YT8531_INIT
 /**
@@ -275,11 +671,51 @@ static void got_ip_event_handler(void *arg, esp_event_base_t event_base,
     ESP_LOGI(TAG, "~~~~~~~~~~~");
 }
 
+
+
+static void udp_echo_task(void *pvParameters)
+{
+    char rx_buffer[256];
+    struct sockaddr_in dest_addr = {
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_family = AF_INET,
+        .sin_port = htons(UDP_PORT),
+    };
+
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    bind(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+    ESP_LOGI(TAG, "UDP echo server listening on port %d", UDP_PORT);
+
+    while (1) {
+        struct sockaddr_in source_addr;
+        socklen_t socklen = sizeof(source_addr);
+        int len = recvfrom(sock, rx_buffer, sizeof(rx_buffer) - 1, 0,
+                            (struct sockaddr *)&source_addr, &socklen);
+        if (len > 0) {
+            rx_buffer[len] = 0;
+            ESP_LOGI(TAG, "Received %d bytes: %s", len, rx_buffer);
+            sendto(sock, rx_buffer, len, 0, (struct sockaddr *)&source_addr, socklen);
+        }
+    }
+}
+
+
+
 void app_main(void)
 {
     // Initialize Ethernet driver
     esp_eth_handle_t eth_handle;
+
+    //test vstupů
+    //xTaskCreate(gpio_blink_test_task, "gpio_blink_test", 4096, NULL, 5, NULL);
+    //test výstupů
+    //xTaskCreate(gpio_input_test_task, "gpio_input_test", 4096, NULL, 5, NULL);
+    //test analogového vstupu
+    //xTaskCreate(adc_battery_test_task, "adc_battery_test", 4096, NULL, 5, NULL);
+    //sawtooth16_init();
+
     ESP_ERROR_CHECK(eth_init(&eth_handle));
+
 
     // Initialize TCP/IP network interface aka the esp-netif (should be called only once in application)
     ESP_ERROR_CHECK(esp_netif_init());
@@ -313,6 +749,10 @@ void app_main(void)
 
     // Start Ethernet driver state machine
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
+
+    //xTaskCreate(udp_echo_task, "udp_echo", 4096, NULL, 5, NULL); // uloženo - jednoduchý echo test
+    xTaskCreate(protocol_task, "protocol_task", 4096, NULL, 5, NULL);
+    audio_playback_init();
 
 #if CONFIG_EXAMPLE_ETH_DEINIT_AFTER_S >= 0
     // For demonstration purposes, wait and then deinit Ethernet network

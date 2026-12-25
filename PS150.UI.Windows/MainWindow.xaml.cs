@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using PS150.Core;
+using PS150.UI.Windows.Audio;
 using LibVLCSharp.Shared;
 
 namespace PS150.UI.Windows
@@ -30,6 +31,12 @@ namespace PS150.UI.Windows
         private readonly OverlayWindow _overlay = new();
 
         private readonly DispatcherTimer _seekOverlayUpdateTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
+
+        // Docasny test protokolu ESP32<->PS150: vysilani testovaciho tonu
+        // pres UDP na GPIO2/GPIO6 (SDM DAC) ESP32 uzlu. Az bude hotove
+        // skutecne zachytavani systemoveho zvuku (WASAPI loopback), tohle
+        // se nahradi.
+        private readonly Esp32AudioStreamer _audioStreamer = new("192.168.150.10", 3333);
 
         public MainWindow()
         {
@@ -84,6 +91,10 @@ namespace PS150.UI.Windows
                 _overlay.UpdateTime(_mediaPlayer.Time, _mediaPlayer.Length);
             };
             _seekOverlayUpdateTimer.Start();
+
+            // Docasny test: hned po startu zacne hrat 440Hz test ton pres
+            // sit na ESP32 (GPIO2/GPIO6 SDM DAC -> sluchatka).
+            _audioStreamer.StartTestTone(440.0);
         }
 
         public void PlayFile(string filePath)
@@ -253,6 +264,7 @@ namespace PS150.UI.Windows
         protected override void OnClosed(EventArgs e)
         {
             // Úklid paměti při zavření okna
+            _audioStreamer.Dispose();
             _seekOverlayUpdateTimer.Stop();
             _overlay.Close();
             _mediaPlayer?.Stop();
