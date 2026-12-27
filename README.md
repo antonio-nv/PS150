@@ -12,9 +12,10 @@ rozšíření (elektronické varhany na Raspberry Pi).
 - sampler/syntezátor pro živé hraní - transpozice/ladění, AJI s ručním nastavením stupnice i automatické, výběr banky a rejstříku, napojení na MIDI IN
 - signálová trasa zatím provizorní  
 - **PS150.UI.Linux** – plán do budouctna
-- **PS150.Core**
-- SW syntezátor zvuku s vlastní bankou, zvukové rejstříky v C#, sampler, používá SW knihovny MuseScore, Burea, Genmidi, OPL3
-- mixážní pult, spektrální analyzér, ekvalizér, aktivní kmitočtová výhybka
+- **PS150.Core:
+- SW syntezátor zvuku: vlastní zvukové rejstříky v C#, OPL3. 
+- Sampler: používá SW knihovny MuseScore, Burea, Genmidi
+- DSP: mixážní pult, spektrální analyzér, ekvalizér, aktivní kmitočtová výhybka
 - **PS150.Analyzer** – SW analyzátor zvuku píšťal a zvonů s 2D grafy (WPF).
 - **PS150.Raspi** – hardwarový syntezátor a sampler, CPU (Raspberry Pi 5, Compute Module 5)
 - **PS150.Esp32** - periferie připojené k CPU přes ethernet: DA a AD převodníky přes I2S, expandéry MCP23016/17 přes I2C, MIDI přes UART, diagnostika, opožděné zapnutí 
