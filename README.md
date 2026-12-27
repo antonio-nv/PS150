@@ -12,7 +12,7 @@ rozšíření (elektronické varhany na Raspberry Pi).
 - sampler/syntezátor pro živé hraní - transpozice/ladění, AJI s ručním nastavením stupnice i automatické, výběr banky a rejstříku, napojení na MIDI IN
 - signálová trasa zatím provizorní  
 - **PS150.UI.Linux** – plán do budouctna
-- **PS150.Core:
+- **PS150.Core**:
 - SW syntezátor zvuku: vlastní zvukové rejstříky v C#, OPL3. 
 - Sampler: používá SW knihovny MuseScore, Burea, Genmidi
 - DSP: mixážní pult, spektrální analyzér, ekvalizér, aktivní kmitočtová výhybka
