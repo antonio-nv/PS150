@@ -16,6 +16,7 @@ using PS150.Core.Banks;        // krok16: banky (BankTable)
 using TE = PS150.Core.ToneEngine.ToneEngine;   // krok16: registr rejstříků
 using PS150.Core.Input;
 using PS150.Core.Network;
+using PS150.UI.Windows.Audio;   // NOVÉ: LoopbackBridge
 using PS150.Core.Tones;
 using PS150.Core.Mixers;       // krok92: MonoChannel (meze Gain/EQ pro skutečně napojený mixpult)
 using PS150.Core.Equalizers;   // krok105: GraphicEqualizer32Band, SpectrumAnalyzer32Band (Active*Eq32/Active*Analyzer32)
@@ -93,10 +94,17 @@ namespace PS150.UI.Windows
         // PS150.Core.
         private readonly GmPianoMidiPlayer _midiPlayer = new();
 
-        // NOVÉ: hlídá, jestli je na síti externí zvukovka (ASRock / RP5).
-        // Když ano, přehrávač posílá zvuk tam; když ne (nebo zmizela),
-        // hraje na zvukovku počítače. Viz OnReceiverChanged.
+        // NOVÉ: hlídá, jestli je na síti ESP32. AudioPlayer sám o sobě na
+        // ESP neposílá (viz komentář u OnReceiverChanged) - _receiverWatcher
+        // tu teď jen spouští/zastavuje univerzální _loopbackBridge a řídí
+        // stavový text v konzoli.
         private AudioReceiverWatcher? _receiverWatcher;
+
+        // NOVÉ: univerzální zvukový most PC -> ESP32 (WASAPI loopback) -
+        // zachytává VŠECHNO, co jede na zvukovku počítače (tenhle přehrávač,
+        // GM banku, Operu, VLC...), dokud ESP32 odpovídá. Viz
+        // PS150.UI.Windows.Audio.LoopbackBridge pro podrobnosti.
+        private readonly LoopbackBridge _loopbackBridge = new();
 
         private readonly object _midiNotesLock = new object();
         private readonly Dictionary<(int Channel, int Note), double> _midiActiveNotes = new();
@@ -715,21 +723,33 @@ namespace PS150.UI.Windows
             _receiverWatcher?.Dispose();
             _receiverWatcher = null;
 
+            _loopbackBridge.Dispose();
+
             _audioPlayer.Stop();
             _audioPlayer.Dispose();
             _midiPlayer.Stop();
         }
 
         /// <summary>
-        /// NOVÉ: externí zvukovka se objevila (info) nebo zmizela (null).
+        /// NOVÉ: ESP32 se objevilo (info) nebo zmizelo (null) na síti.
         /// Přichází z vlákna hlídače, proto se přepíná přes Dispatcher.
+        ///
+        /// ZMĚNA: AudioPlayer už svůj vlastní přímý síťový výstup NEPOUŽÍVÁ
+        /// (SetNetworkTarget se sem záměrně nevolá) - vždycky hraje jen na
+        /// zvukovku počítače. Zvuk na ESP32 teď univerzálně posílá
+        /// _loopbackBridge (WASAPI loopback - zachytí doslova všechno, co
+        /// jede na zvukovku, včetně tohohle přehrávače, GM banky, Opery,
+        /// VLC...). Kdyby AudioPlayer POSÍLAL na ESP přímo A ZÁROVEŇ
+        /// _loopbackBridge zachytával tu samou zvukovku, mluvili by na ESP
+        /// dva nezávislí odesílatelé najednou - proto je tahle cesta teď
+        /// záměrně mrtvá.
         /// </summary>
         private void OnReceiverChanged(ReceiverInfo? info)
         {
+            _loopbackBridge.OnReceiverChanged(info);
+
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                IPEndPoint? endpoint = info != null ? _receiverWatcher?.Endpoint : null;
-                _audioPlayer.SetNetworkTarget(endpoint, endpoint != null ? info : null);
                 _grid.Clear();
             }));
         }
@@ -2301,9 +2321,23 @@ namespace PS150.UI.Windows
                 Segment(ajiText + "  ", ConsoleColor.Cyan);
             }
 
-            if (!_isMidiMode && _audioPlayer.UsesNetwork)
+            // NOVÉ: vždy viditelný stavový text, kam zvuk skutečně jde - dřív
+            // se nic nepsalo, pokud zrovna nehrálo na síť (ticho v tomhle
+            // místě řádku vypadalo jako prázdné/nedodělané).
+            //
+            // ZMĚNA: tenhle přehrávač sám na ESP neposílá (viz komentář u
+            // OnReceiverChanged) - "ESP32" tu znamená, že _loopbackBridge
+            // právě ESP32 vidí na síti a zachytává/posílá tam VŠECHNO
+            // (včetně tohohle přehrávače a GM banky), ne jen zvuk z tohohle
+            // okna.
+            ReceiverInfo? receiver = _receiverWatcher?.Current;
+            if (receiver != null)
             {
-                Segment($"Vystup: ASRock {_audioPlayer.NetworkLatencyMs}ms  ", ConsoleColor.Green);
+                Segment($"Vystup: ESP32 {receiver.LatencyMs}ms  ", ConsoleColor.Green);
+            }
+            else
+            {
+                Segment(_isMidiMode ? "Vystup: zvukovka (GM)  " : "Vystup: zvukovka  ", ConsoleColor.Cyan);
             }
 
             if (_form.Error != null)

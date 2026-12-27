@@ -34,8 +34,11 @@ static const char *TAG = "eth_basic_example";
 #define PROTO_MAGIC    0xA5
 #define PROTO_VERSION  1
 #define MY_NODE_ID     1
-#define UDP_PORT 3333
+#define UDP_PORT 3333   // ridici kanal (Esp32Protocol): HANDSHAKE/HEARTBEAT, pozdeji I2C/UART/diagnostika - zvuk uz NE
 #define AUDIO_PRIME_THRESHOLD 512   // ctvrtina bufferu, ~46ms pri 11025Hz - rezerva pred startem/restartem
+#define AUDIO_NET_PORT 5150   // univerzalni zvukovy protokol (AudioPacket/AudioDiscovery) - stejny jako pouziva ASROCK
+#define AUDIO_LATENCY_MS ((AUDIO_PRIME_THRESHOLD * 1000) / AUDIO_SAMPLE_RATE_HZ + 20)   // hlasime PC v discovery odpovedi (~66ms)
+#define NET_RX_BUFFER_SIZE 1500   // vejde se pod MTU, i se zvukovym paketem 128 snimku/stereo/float32 (1052 bajtu)
 
 // Pořadí přesně podle fyzického headeru: levý sloupec shora dolů, pak pravý sloupec shora dolů
 static const int gpio_test_pins[] = {
@@ -216,41 +219,146 @@ static void protocol_task(void *pvParameters)
                 sendto(sock, tx_buffer, sizeof(tx_buffer), 0, (struct sockaddr *)&source_addr, socklen);
                 break;
             }
-            case MSG_AUDIO: {
-                static int audio_pkt_count = 0;
-                static uint32_t last_audio_seq = 0;
-                static bool have_last_seq = false;
-
-                audio_pkt_count++;
-
-                if (have_last_seq && hdr->seq != last_audio_seq + 1) {
-                    ESP_LOGW(TAG, "MSG_AUDIO: VYPADEK! ocekavano seq=%u, prislo seq=%u (chybi %u paketu)",
-                             (unsigned)(last_audio_seq + 1), (unsigned)hdr->seq, (unsigned)(hdr->seq - (last_audio_seq + 1)));
-                }
-                last_audio_seq = hdr->seq;
-                have_last_seq = true;
-
-                if (audio_pkt_count % 50 == 1) {
-                    ESP_LOGI(TAG, "MSG_AUDIO #%d, payload=%d bajtu, max_mezera_timeru=%lld us",
-                             audio_pkt_count, len - (int)sizeof(packet_header_t), (long long)max_callback_gap_us);
-                }
-
-                int payload_len = len - sizeof(packet_header_t);
-                const int8_t *payload = (const int8_t *)(rx_buffer + sizeof(packet_header_t));
-                int num_pairs = payload_len / 2;
-
-                for (int i = 0; i < num_pairs; i++) {
-                    uint32_t next_head = (audio_head + 1) & (AUDIO_RINGBUF_SIZE - 1);
-                    if (next_head == (audio_tail & (AUDIO_RINGBUF_SIZE - 1))) break; // buffer plný -> zahodit zbytek
-                    audio_ringbuf[audio_head & (AUDIO_RINGBUF_SIZE - 1)].left  = payload[i*2 + 0];
-                    audio_ringbuf[audio_head & (AUDIO_RINGBUF_SIZE - 1)].right = payload[i*2 + 1];
-                    audio_head++;
-                }
-                break;
-            }
+            // MSG_AUDIO: ZRUSENO - zvuk uz nejde pres tenhle (ridici) kanal,
+            // viz audio_network_task (univerzalni AudioPacket/AudioDiscovery
+            // protokol na portu AUDIO_NET_PORT, stejny jako pouziva ASROCK).
             default:
                 ESP_LOGW(TAG, "Neznámý typ zprávy: %d", hdr->msg_type);
                 break;
+        }
+    }
+}
+
+
+
+// --- Univerzalni zvukovy protokol (AudioPacket/AudioDiscovery), port AUDIO_NET_PORT ---
+// Stejny format jako pouziva PS150.Core.Network na strane PC (puvodne pro
+// ASROCK) - diky tomu PS150 strana nepotrebuje zadny novy kod, jen misto
+// ASROCKu nastavi jako cil tohle ESP32. Rozlozeni viz PS150.Core/30_Network/
+// AudioPacket.cs a AudioDiscovery.cs (28B hlavicka 'P','S'..., probe 'P','Q',
+// odpoved 'P','A').
+
+typedef struct {
+    uint8_t  magic0;    // 'P'
+    uint8_t  magic1;    // 'S'
+    uint8_t  version;   // 1
+    uint8_t  format;    // 0 = float32, 1 = int16
+    uint8_t  channels;
+    uint8_t  flags;     // rezervovano, 0
+    uint16_t frame_count;
+    int32_t  sample_rate;
+    uint32_t stream_id;
+    uint32_t sequence;
+    int64_t  first_frame;
+} __attribute__((packed)) audio_packet_header_t;   // 28 bajtu
+
+static void audio_network_task(void *pvParameters)
+{
+    char rx_buffer[NET_RX_BUFFER_SIZE];
+    struct sockaddr_in dest_addr = {
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_family = AF_INET,
+        .sin_port = htons(AUDIO_NET_PORT),
+    };
+
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    bind(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+    ESP_LOGI(TAG, "Audio server (AudioPacket/AudioDiscovery) naslouchá na portu %d", AUDIO_NET_PORT);
+
+    uint32_t current_stream_id = 0;
+    bool have_stream = false;
+    uint32_t last_seq = 0;
+    bool have_last_seq = false;
+    int audio_pkt_count = 0;
+
+    while (1) {
+        struct sockaddr_in source_addr;
+        socklen_t socklen = sizeof(source_addr);
+        int len = recvfrom(sock, rx_buffer, sizeof(rx_buffer) - 1, 0,
+                            (struct sockaddr *)&source_addr, &socklen);
+        if (len <= 0) continue;
+
+        // Discovery dotaz "jsi tam?" (8 bajtu: 'P','Q', verze, 0, nonce u32)
+        if (len == 8 && rx_buffer[0] == 'P' && rx_buffer[1] == 'Q' && (uint8_t)rx_buffer[2] == 1) {
+            uint32_t nonce;
+            memcpy(&nonce, rx_buffer + 4, 4);
+
+            uint8_t reply[16];
+            reply[0] = 'P'; reply[1] = 'A'; reply[2] = 1; reply[3] = 0;
+            memcpy(reply + 4, &nonce, 4);
+            int32_t sr = AUDIO_SAMPLE_RATE_HZ;
+            memcpy(reply + 8, &sr, 4);
+            reply[12] = 2;   // kanaly (zatim vzdy stereo na vstupu, i u Verze B - vyhybka je az uvnitr ESP)
+            reply[13] = 0;
+            uint16_t latency = AUDIO_LATENCY_MS;
+            memcpy(reply + 14, &latency, 2);
+
+            sendto(sock, reply, sizeof(reply), 0, (struct sockaddr *)&source_addr, socklen);
+            continue;
+        }
+
+        // Zvukovy paket (hlavicka 28 bajtu: 'P','S', verze, ...)
+        if (len < (int)sizeof(audio_packet_header_t) ||
+            rx_buffer[0] != 'P' || rx_buffer[1] != 'S' || (uint8_t)rx_buffer[2] != 1) {
+            continue;
+        }
+
+        audio_packet_header_t hdr;
+        memcpy(&hdr, rx_buffer, sizeof(hdr));
+
+        if (hdr.channels != 2 || hdr.frame_count == 0) continue;   // zatim jen stereo vstup
+
+        int bytes_per_sample = (hdr.format == 0) ? 4 : 2;   // 0 = float32, 1 = int16
+        int expected_len = (int)sizeof(audio_packet_header_t) + hdr.frame_count * hdr.channels * bytes_per_sample;
+        if (len != expected_len) continue;
+
+        if (!have_stream || hdr.stream_id != current_stream_id) {
+            current_stream_id = hdr.stream_id;
+            have_stream = true;
+            have_last_seq = false;
+            audio_primed = false;   // novy zdroj (restart PC, zmena skladby...) - zacneme znovu s rezervou
+            ESP_LOGI(TAG, "Novy zvukovy proud, stream_id=%u", (unsigned)hdr.stream_id);
+        }
+
+        if (have_last_seq && hdr.sequence != last_seq + 1) {
+            ESP_LOGW(TAG, "AUDIO: VYPADEK! ocekavano seq=%u, prislo seq=%u (chybi %u paketu)",
+                     (unsigned)(last_seq + 1), (unsigned)hdr.sequence, (unsigned)(hdr.sequence - (last_seq + 1)));
+        }
+        last_seq = hdr.sequence;
+        have_last_seq = true;
+
+        audio_pkt_count++;
+        if (audio_pkt_count % 200 == 1) {
+            ESP_LOGI(TAG, "AUDIO #%d, format=%s, max_mezera_timeru=%lld us",
+                     audio_pkt_count, hdr.format == 0 ? "float32" : "int16", (long long)max_callback_gap_us);
+        }
+
+        const uint8_t *payload = (const uint8_t *)(rx_buffer + sizeof(audio_packet_header_t));
+
+        for (int i = 0; i < hdr.frame_count; i++) {
+            int8_t l8, r8;
+
+            if (hdr.format == 0) {   // float32, -1..1
+                float lf, rf;
+                memcpy(&lf, payload + (size_t)(i * 2 + 0) * 4, 4);
+                memcpy(&rf, payload + (size_t)(i * 2 + 1) * 4, 4);
+                if (lf > 1.0f) lf = 1.0f; else if (lf < -1.0f) lf = -1.0f;
+                if (rf > 1.0f) rf = 1.0f; else if (rf < -1.0f) rf = -1.0f;
+                l8 = (int8_t)(lf * 127.0f);
+                r8 = (int8_t)(rf * 127.0f);
+            } else {   // int16
+                int16_t li, ri;
+                memcpy(&li, payload + (size_t)(i * 2 + 0) * 2, 2);
+                memcpy(&ri, payload + (size_t)(i * 2 + 1) * 2, 2);
+                l8 = (int8_t)(li >> 8);
+                r8 = (int8_t)(ri >> 8);
+            }
+
+            uint32_t next_head = (audio_head + 1) & (AUDIO_RINGBUF_SIZE - 1);
+            if (next_head == (audio_tail & (AUDIO_RINGBUF_SIZE - 1))) break;   // buffer plný -> zahodit zbytek
+            audio_ringbuf[audio_head & (AUDIO_RINGBUF_SIZE - 1)].left  = l8;
+            audio_ringbuf[audio_head & (AUDIO_RINGBUF_SIZE - 1)].right = r8;
+            audio_head++;
         }
     }
 }
@@ -751,7 +859,8 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
     //xTaskCreate(udp_echo_task, "udp_echo", 4096, NULL, 5, NULL); // uloženo - jednoduchý echo test
-    xTaskCreate(protocol_task, "protocol_task", 4096, NULL, 5, NULL);
+    xTaskCreate(protocol_task, "protocol_task", 4096, NULL, 5, NULL);         // ridici kanal (port UDP_PORT)
+    xTaskCreate(audio_network_task, "audio_network", 4096, NULL, 5, NULL);    // zvuk (port AUDIO_NET_PORT)
     audio_playback_init();
 
 #if CONFIG_EXAMPLE_ETH_DEINIT_AFTER_S >= 0

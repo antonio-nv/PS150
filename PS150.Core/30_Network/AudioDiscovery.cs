@@ -8,8 +8,15 @@ namespace PS150.Core.Network
     /// </summary>
     public static class NetworkDefaults
     {
-        /// <summary>Adresa externí zvukovky (ASRock, později RP5).</summary>
-        public const string ReceiverAddress = "192.168.0.240";
+        /// <summary>
+        /// Adresa externí zvukovky. ZMĚNA: definitivní ethernetový zvukový
+        /// výstup je teď ESP32 (ne ASROCK - ten zůstává bokem jako testovací
+        /// nástroj, viz PS150.Asrock, a dá se sem dočasně dosadit zpátky
+        /// kdykoliv to bude potřeba vyzkoušet). ESP32 i ASROCK mluví STEJNÝM
+        /// protokolem (viz AudioPacket/AudioDiscovery), takže žádný další kód
+        /// tahle změna nevyžaduje.
+        /// </summary>
+        public const string ReceiverAddress = "192.168.150.10";
 
         /// <summary>UDP port, na kterém příjemce poslouchá (zvuk i dotazy "jsi tam?").</summary>
         public const int Port = 5150;
