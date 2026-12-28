@@ -106,6 +106,13 @@ namespace PS150.UI.Windows
         // PS150.UI.Windows.Audio.LoopbackBridge pro podrobnosti.
         private readonly LoopbackBridge _loopbackBridge = new();
 
+        // NOVÉ: časová synchronizace master(PC)->slave(ESP32) - PC pravidelně
+        // posílá svůj Stopwatch čas, ESP si podle něj tlumeně doladí tempo
+        // přehrávání. Viz PS150.Core.Network.TimeSyncMaster/TimeSyncBeacon a
+        // audio_playback_timer_callback ve firmwaru (tam i log "TIMESYNC").
+        // Prototyp: zatím natvrdo stejný cíl jako _receiverWatcher.
+        private readonly TimeSyncMaster _timeSyncMaster = new();
+
         private readonly object _midiNotesLock = new object();
         private readonly Dictionary<(int Channel, int Note), double> _midiActiveNotes = new();
         private int[] _midiUsedChannels = Array.Empty<int>();
@@ -453,6 +460,21 @@ namespace PS150.UI.Windows
                 _receiverWatcher = null;
             }
 
+            // NOVÉ: časová synchronizace - viz pole _timeSyncMaster výše.
+            // Prototyp: posíláme na stejnou adresu/port jako zvuk (ESP si
+            // "P","T" zprávy čte ve stejné smyčce jako AudioPacket, jen na
+            // jiný magic bajt - viz audio_network_task ve firmwaru).
+            try
+            {
+                _timeSyncMaster.AddTarget(new System.Net.IPEndPoint(
+                    System.Net.IPAddress.Parse(NetworkDefaults.ReceiverAddress), NetworkDefaults.Port));
+                _timeSyncMaster.Start();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[FileBrowserWindow] Časová synchronizace se nespustila: {ex.Message}");
+            }
+
             _grid =new TextGridControl(Cols, 20);
             Canvas.SetLeft(_grid, 0);
             Canvas.SetTop(_grid, 0);
@@ -722,6 +744,8 @@ namespace PS150.UI.Windows
             // NOVÉ: nejdřív zastavit hlídání sítě, ať už nic nesahá na přehrávač.
             _receiverWatcher?.Dispose();
             _receiverWatcher = null;
+
+            _timeSyncMaster.Dispose();
 
             _loopbackBridge.Dispose();
 
@@ -2334,6 +2358,10 @@ namespace PS150.UI.Windows
             if (receiver != null)
             {
                 Segment($"Vystup: ESP32 {receiver.LatencyMs}ms  ", ConsoleColor.Green);
+                // NOVÉ: kolikátou časovou značku už jsme poslali - jen pro
+                // ověření, že _timeSyncMaster vůbec běží a vysílá (přesný
+                // odhad posunu je vidět v sériovém logu ESP32, řádky "TIMESYNC").
+                Segment($"Sync #{_timeSyncMaster.LastSentSequence}  ", ConsoleColor.DarkGreen);
             }
             else
             {

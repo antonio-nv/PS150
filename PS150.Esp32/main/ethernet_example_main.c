@@ -120,6 +120,22 @@ static volatile bool audio_primed = false;
 static volatile int64_t last_callback_time_us = 0;
 static volatile int64_t max_callback_gap_us = 0;
 
+// Casova synchronizace s masterem (PC) - viz TimeSyncBeacon.cs / TimeSyncMaster.cs
+// na strane PC a zpracovani zpravy 'P','T' v audio_network_task nize.
+// master_offset_us = vyhlazeny odhad (master_cas - nas_cas) v mikrosekundach;
+// kladny = master je pred nami (musime zrychlit), zaporny = predbihame (zpomalit).
+// Korekce je ZAMERNE pozvolna (viz audio_playback_timer_callback) - nejvys
+// jeden vzorek navic/mene za tik, nikdy skokem.
+static volatile int64_t master_offset_us = 0;
+static volatile bool have_master_offset = false;
+// Referencni bod z prvni prijate TIMESYNC zpravy (viz audio_network_task) -
+// PC pocita cas od spusteni PS150.exe, ESP32 od sveho bootu, takze surovy
+// rozdil mezi nimi je v radu sekund a sam o sobe nic neznamena. master_offset_us
+// vyse pak uz sleduje jen odchylku OD tohohle bodu (= skutecny drift hodin).
+static volatile int64_t baseline_offset_us = 0;
+static volatile bool correction_hold_sample = false;   // tenhle tik jen zopakovat posledni vzorek
+static audio_sample_t last_played = {0, 0};
+
 static IRAM_ATTR void audio_playback_timer_callback(void *arg)
 {
     int64_t now = esp_timer_get_time();
@@ -141,14 +157,36 @@ static IRAM_ATTR void audio_playback_timer_callback(void *arg)
         }
     }
 
-    if (audio_tail != audio_head) {
-        audio_sample_t s = audio_ringbuf[audio_tail & (AUDIO_RINGBUF_SIZE - 1)];
-        audio_tail++;
-        sdm_channel_set_pulse_density(sdm_left,  s.left);
-        sdm_channel_set_pulse_density(sdm_right, s.right);
-    } else {
+    if (audio_tail == audio_head) {
         audio_primed = false;      // uplne vycerpano -> znovu pockat na rezervu
+        return;
     }
+
+    // Jemna korekce tempa podle casove synchronizace s masterem (viz vyse
+    // a TIMESYNC log v audio_network_task). Nejvys jeden vzorek za tik.
+    const int64_t SAMPLE_PERIOD_US = 1000000 / AUDIO_SAMPLE_RATE_HZ;
+    if (have_master_offset) {
+        if (master_offset_us > SAMPLE_PERIOD_US && available > 2) {
+            audio_tail++;                       // tise zahodime jeden vzorek navic (dohanime master)
+            master_offset_us -= SAMPLE_PERIOD_US;
+        } else if (master_offset_us < -SAMPLE_PERIOD_US) {
+            correction_hold_sample = true;      // tenhle tik zopakujeme posledni vzorek (zpomalujeme)
+            master_offset_us += SAMPLE_PERIOD_US;
+        }
+    }
+
+    if (correction_hold_sample) {
+        correction_hold_sample = false;
+        sdm_channel_set_pulse_density(sdm_left,  last_played.left);
+        sdm_channel_set_pulse_density(sdm_right, last_played.right);
+        return;
+    }
+
+    audio_sample_t s = audio_ringbuf[audio_tail & (AUDIO_RINGBUF_SIZE - 1)];
+    audio_tail++;
+    last_played = s;
+    sdm_channel_set_pulse_density(sdm_left,  s.left);
+    sdm_channel_set_pulse_density(sdm_right, s.right);
 }
 
 static void audio_playback_init(void)
@@ -294,6 +332,49 @@ static void audio_network_task(void *pvParameters)
             memcpy(reply + 14, &latency, 2);
 
             sendto(sock, reply, sizeof(reply), 0, (struct sockaddr *)&source_addr, socklen);
+            continue;
+        }
+
+        // Casova synchronizace master->slave (viz TimeSyncBeacon.cs/TimeSyncMaster.cs
+        // na PC strane): 16 bajtu 'P','T', verze, 0, poradove cislo (u32),
+        // cas mastera v mikrosekundach (i64). Posila se pravidelne, nezavisle
+        // na zvukovych paketech - pouzivame ji jen k jemnemu dolad'ovani tempa
+        // prehravani (viz audio_playback_timer_callback), nijak jinak.
+        if (len == 16 && rx_buffer[0] == 'P' && rx_buffer[1] == 'T' && (uint8_t)rx_buffer[2] == 1) {
+            uint32_t ts_seq;
+            int64_t master_time_us;
+            memcpy(&ts_seq, rx_buffer + 4, 4);
+            memcpy(&master_time_us, rx_buffer + 8, 8);
+
+            int64_t local_now_us = esp_timer_get_time();
+            int64_t raw_offset = master_time_us - local_now_us;
+
+            if (!have_master_offset) {
+                // Prvni zprava: ulozime si surovy rozdil jako referencni bod.
+                // Je to v radu sekund (zavisi jen na tom, kdy byl spusten
+                // PS150.exe vs. kdy nabootovalo tohle ESP32) a sam o sobe
+                // nic neznamena - korigovat ho by znamenalo prehravat ticho,
+                // dokud by se nedohnal (presne tenhle bug jsme chytili).
+                baseline_offset_us = raw_offset;
+                master_offset_us = 0;   // zatim zadna znama odchylka od referencniho bodu
+                have_master_offset = true;
+                ESP_LOGI(TAG, "TIMESYNC: prvni zprava, baseline_offset=%lld us (ocekavane v radu sekund, v poradku)",
+                         (long long)baseline_offset_us);
+            } else {
+                // Skutecny drift hodin = jak moc se surovy rozdil od ted
+                // posunul oproti referencnimu bodu. Tohle uz je rozumne
+                // male cislo, ktere ma smysl tlumene (EMA, alfa = 1/8)
+                // dohanet - nereagujeme naplno na kazdou zasumenou zpravu.
+                int64_t raw_drift = raw_offset - baseline_offset_us;
+                master_offset_us += (raw_drift - master_offset_us) / 8;
+
+                static uint32_t timesync_log_count = 0;
+                timesync_log_count++;
+                if (timesync_log_count % 10 == 1) {
+                    ESP_LOGI(TAG, "TIMESYNC #%u: surovy_drift=%lld us, vyhlazeny_drift=%lld us",
+                             (unsigned)ts_seq, (long long)raw_drift, (long long)master_offset_us);
+                }
+            }
             continue;
         }
 
