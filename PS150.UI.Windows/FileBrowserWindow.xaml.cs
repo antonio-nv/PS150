@@ -460,6 +460,14 @@ namespace PS150.UI.Windows
                 _receiverWatcher = null;
             }
 
+            // krok123: metrová trasa loopbacku (VU metr) - VŽDY zapnutá, bez
+            // ohledu na to, jestli je ESP32 zrovna na síti (na rozdíl od
+            // OnReceiverChanged/_loopbackBridge.IsActive výš, co řeší jen
+            // posílání na ESP). Chyba tady nesmí shodit start přehrávače -
+            // viz StartMetering, při selhání zůstane MeteringActive=false a
+            // Tick() se vrátí k dřívějšímu zdroji (_audioPlayer/_midiPlayer).
+            _loopbackBridge.StartMetering();
+
             // NOVÉ: časová synchronizace - viz pole _timeSyncMaster výše.
             // Prototyp: posíláme na stejnou adresu/port jako zvuk (ESP si
             // "P","T" zprávy čte ve stejné smyčce jako AudioPacket, jen na
@@ -910,10 +918,30 @@ namespace PS150.UI.Windows
             // Windows GS Wavetable Synth (externí, nepřístupné vzorky) a
             // doopravdy nebylo co měřit. Teď vlastní vzorky máme, takže se
             // měří pořád, jen ze dvou různých zdrojů podle režimu.
-            var (peakL, peakR) = _isMidiMode ? _midiPlayer.ReadPeakLevels() : _audioPlayer.ReadPeakLevels();
-            float organPeakForLR = App.OrganEngine?.ReadPeak() ?? 0f;
-            _leftDb = AudioMeter.LinearToDecibels(Math.Max(peakL, organPeakForLR));
-            _rightDb = AudioMeter.LinearToDecibels(Math.Max(peakR, organPeakForLR));
+            // krok123: metrová trasa loopbacku (LoopbackBridge.MeteringActive/
+            // ReadPeakLevels) běží VŽDY, nezávisle na tom, jestli je ESP32 na
+            // síti (na rozdíl od dřívějšího IsActive, co řešilo jen posílání
+            // na ESP) - viz StartMetering, volané jednou při startu okna.
+            // Hlavní stereo VU metr tedy ukazuje skutečný post-mix signál
+            // celé zvukovky (PS150 + GM banka + Opera + cokoliv jiného), ne
+            // jen vlastní dekódovaný soubor - viz komentář v LoopbackBridge.
+            // cs. Fallback na _audioPlayer/_midiPlayer zůstává jen pro
+            // nepravděpodobný případ, že by se WASAPI loopback capture
+            // vůbec nepodařilo nastartovat (MeteringActive=false).
+            float leftPeak, rightPeak;
+            if (_loopbackBridge.MeteringActive)
+            {
+                (leftPeak, rightPeak) = _loopbackBridge.ReadPeakLevels();
+            }
+            else
+            {
+                var (peakL, peakR) = _isMidiMode ? _midiPlayer.ReadPeakLevels() : _audioPlayer.ReadPeakLevels();
+                float organPeakForLR = App.OrganEngine?.ReadPeak() ?? 0f;
+                leftPeak = Math.Max(peakL, organPeakForLR);
+                rightPeak = Math.Max(peakR, organPeakForLR);
+            }
+            _leftDb = AudioMeter.LinearToDecibels(leftPeak);
+            _rightDb = AudioMeter.LinearToDecibels(rightPeak);
 
             // Záhlaví (včetně VU metrů) se kreslí až po změření úrovní výše.
             RenderDashboard();
@@ -2204,27 +2232,30 @@ namespace PS150.UI.Windows
             // nevejde (přesně na těsno, viz RenderWidgetPreview).
             _grid.SetCursorPosition(0, 2);
             _grid.ForegroundColor = ConsoleColor.DarkGray;
-            _grid.Write(MeterBoxTop + " " + MeterBoxTop);
+            _grid.Write(StereoMeterBoxTop + " " + StereoMeterBoxTop);
             _grid.ResetColor();
             _grid.Write(new string(' ', Math.Max(0, Cols - _grid.CursorX)));
             _grid.WriteLine();
 
             _grid.SetCursorPosition(0, 3);
             _grid.ForegroundColor = ConsoleColor.DarkGray;
-            _grid.Write(MeterBoxTicks + " " + MeterBoxTicks);
+            _grid.Write(StereoMeterBoxTicks + " " + StereoMeterBoxTicks);
             _grid.ResetColor();
             _grid.Write(new string(' ', Math.Max(0, Cols - _grid.CursorX)));
             _grid.WriteLine();
 
             _grid.SetCursorPosition(0, 4);
             {
-                const int meterWidth = 40;
+                // krok122: -80..+10dB (dřív -80..0dB), width 50 (dřív 40) -
+                // viz StereoMeterBoxTop/Ticks/Bottom výš a AudioMeter.LinearToDecibels.
+                // hotDb=0.0 (dřív výchozích -5.0) - do červena teprve nad 0dB.
+                const int meterWidth = 50;
 
                 _grid.ResetColor();
-                DrawMeterBar(_leftDb, meterWidth, "L");
+                DrawMeterBar(_leftDb, meterWidth, "L", maxDb: 10.0, hotDb: 0.0);
                 _grid.BackgroundColor = ConsoleColor.Black;
                 _grid.Write(" ");
-                DrawMeterBar(_rightDb, meterWidth, "P");
+                DrawMeterBar(_rightDb, meterWidth, "P", maxDb: 10.0, hotDb: 0.0);
                 _grid.ResetColor();
             }
             _grid.Write(new string(' ', Math.Max(0, Cols - _grid.CursorX)));
@@ -2232,7 +2263,7 @@ namespace PS150.UI.Windows
 
             _grid.SetCursorPosition(0, 5);
             _grid.ForegroundColor = ConsoleColor.DarkGray;
-            _grid.Write(MeterBoxBottom + " " + MeterBoxBottom);
+            _grid.Write(StereoMeterBoxBottom + " " + StereoMeterBoxBottom);
             _grid.ResetColor();
             _grid.Write(new string(' ', Math.Max(0, Cols - _grid.CursorX)));
             _grid.WriteLine();
@@ -2366,6 +2397,26 @@ namespace PS150.UI.Windows
             else
             {
                 Segment(_isMidiMode ? "Vystup: zvukovka (GM)  " : "Vystup: zvukovka  ", ConsoleColor.Cyan);
+            }
+
+            // krok124 (dočasně, na ladění "Metr:LB, ale VU metry na nule"):
+            // ev = kolikrát přišlo WASAPI DataAvailable (capture skutečně
+            // něco dodal), lp = kolikrát proběhla čtecí smyčka MeterPump
+            // (vlákno žije), nz = kolikrát z toho vyšel nenulový peak. Pokud
+            // ev=0 -> WASAPI nic nedodává (capture/zařízení). Pokud ev roste,
+            // ale lp ne -> vlákno nejspíš spadlo hned na startu. Pokud lp
+            // roste, ale nz ne -> data/vlákno žije, ale signál v bufferu je
+            // pořád nulový (špatný kanál/pořadí/zdroj). err = text poslední
+            // zachycené výjimky, pokud nějaká byla.
+            if (_loopbackBridge.MeteringActive)
+            {
+                var (ev, lp, nz, err) = _loopbackBridge.MeterDebug;
+                Segment($"Metr:LB ev={ev} lp={lp} nz={nz}  ", ConsoleColor.Green);
+                if (err != null) Segment($"MetrErr:{err}  ", ConsoleColor.Red);
+            }
+            else
+            {
+                Segment("Metr:int  ", ConsoleColor.Yellow);
             }
 
             if (_form.Error != null)
@@ -2578,6 +2629,21 @@ namespace PS150.UI.Windows
         private const string MeterBoxBottom = "└───────┴───────┴───────┴───────┴──────┘";
         private const string MeterBoxTicks = "-80     -40     -20     -10     -5     0";
 
+        // krok122: SAMOSTATNÉ konstanty jen pro hlavní stereo VU metr nahoře
+        // (RenderDashboard, řádky 2-5) - NEsahat na MeterBoxTop/Ticks/Bottom
+        // výš, ty pořád používá spektrální analyzér a mixpult (width 40,
+        // vedle EqBoxTop/FieldsBoxTop atd. - jejich 121znakový rozpočet by se
+        // rozšířením rozbil). Width 50, rozsah -80..+10dB (viz
+        // AudioMeter.LinearToDecibels), stejná mocninná křivka (gamma=2.0)
+        // natažená přes CELÝ rozsah najednou (ne dva slepené segmenty), ať
+        // nevznikne na 0dB žádný "šev" v hustotě - -5..0dB vychází skoro
+        // identicky jako dřív (35->40 ve width 40, tady 35->40 ve width 50,
+        // viz diskuze). hotDb posunuto z -5.0 na 0.0 - do červena teprve při
+        // skutečném překročení 0dB (deset posledních znaků = 0..+10dB zóna).
+        private const string StereoMeterBoxTop = "┌─────────┬───────────┬───────┬────┬────┬────┬───┐";
+        private const string StereoMeterBoxBottom = "└─────────┴───────────┴───────┴────┴────┴────┴───┘";
+        private const string StereoMeterBoxTicks = "-80       -40         -20     -10  -5   0  +5  +10";
+
         /// <summary>
         /// krok72/73/74: vykreslí jeden pruh VU metru šířky <paramref name="width"/> na
         /// aktuální pozici kurzoru. Segmenty = barva POZADÍ (mezera): tmavě zelená pro
@@ -2589,9 +2655,16 @@ namespace PS150.UI.Windows
         /// obojí bílým písmem, podkladová barva segmentu pod písmeny zůstává beze změny.
         /// Žádný text se nepíše mimo tenhle pruh (ani před, ani za).
         /// </summary>
-        private void DrawMeterBar(double db, int width, string channelLabel)
+        /// <summary>
+        /// krok122: maxDb/hotDb mají stejné výchozí hodnoty jako dřív
+        /// (0,0dB / -5,0dB) - volání beze změny (spektrální analyzér,
+        /// mixpult) se tedy chovají úplně stejně jako dřív. Jediné volání,
+        /// co teď posílá jiné hodnoty (+10,0dB / 0,0dB), je hlavní stereo
+        /// VU metr nahoře (viz RenderDashboard) - viz MeterBoxTicks2.
+        /// </summary>
+        private void DrawMeterBar(double db, int width, string channelLabel, double maxDb = 0.0, double hotDb = -5.0)
         {
-            var cells = AudioMeter.RenderMeterCells(db, width);
+            var cells = AudioMeter.RenderMeterCells(db, width, maxDb: maxDb, hotDb: hotDb);
             string valueText = $"{db,6:F1}dB";
             int valueStart = Math.Max(0, width - valueText.Length);
 

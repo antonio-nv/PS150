@@ -1,4 +1,4 @@
-﻿namespace PS150.Core.VUMeters
+namespace PS150.Core.VUMeters
 {
     /// <summary>
     /// krok72: neutrální (UI-agnostický) stav jedné buňky VU metru - stejný
@@ -23,14 +23,23 @@
     {
         /// <summary>
         /// Calculates logarithmic dB level from linear sample amplitude.
-        /// Range: -120 dB to 0 dB.
+        /// Range: -120 dB to +20 dB.
+        /// krok122: horní mez bývala natvrdo 0,0dB (= 1,0 float, "plný rozsah") -
+        /// to je sice de facto konvence pro 0dBFS, ale cokoliv NAD ní (loopback
+        /// zachytává Windows mix engine PŘED jeho vlastním finálním ořezem - viz
+        /// LoopbackBridge) se tím neviditelně usekávalo na přesně 0,0dB. Zvednuto
+        /// na +20dB, ať je vidět i překročení (hlavní stereo VU metr ve
+        /// FileBrowserWindow teď zobrazuje -80..+10dB - viz DrawMeterBar).
+        /// Volající, co pořád používají výchozí maxDb=0 v RenderMeterCells
+        /// (spektrální analyzér, mixpult), se tímhle nezmění - Warp si
+        /// normalized stejně ořízne na 1.0, tedy "plný pruh" jako dřív.
         /// </summary>
         public static double LinearToDecibels(float peak)
         {
             if (peak <= 0.000001f) return -120.0; // Dynamic range floor
 
             double db = 20.0 * Math.Log10(peak);
-            return Math.Max(-120.0, Math.Min(0.0, db));
+            return Math.Max(-120.0, Math.Min(20.0, db));
         }
 
         /// <summary>
