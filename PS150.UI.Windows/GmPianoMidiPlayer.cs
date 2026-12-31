@@ -333,9 +333,19 @@ namespace PS150.UI.Windows
         // poslali syntezátoru. Je to nutné, protože ladění se může změnit
         // zrovna, když nota ještě zní: NoteOff pak musí jít na TU SAMOU
         // (posunutou) notu jako NoteOn, jinak by nota zůstala viset.
-        // Používá se jen z přehrávacího vlákna.
+        // krok129: NALEZENÝ BUG (reálný pád, crash.log 2026-12-25) - komentář
+        // "Používá se jen z přehrávacího vlákna" byl MYLNÝ: SetTuning() níž
+        // (volaná z ApplyTuning/UI vlákna, typicky při ladění A4/transpozici
+        // za hraní) čte a mění _sentNotes SOUČASNĚ s přehrávacím vláknem
+        // (SendTunedNoteOn/SendTunedNoteOffCore níž, volané z EventPlayed).
+        // Dictionary<> není thread-safe ani pro souběžné čtení+zápis - odtud
+        // KeyNotFoundException (SetTuning si udělala snímek klíčů přes
+        // .ToArray(), ale než stihla přečíst hodnotu, přehrávací vlákno mezi
+        // tím stejný klíč smazalo přes NoteOff). Oprava: _sentNotesLock
+        // kolem KAŽDÉHO přístupu (čtení i zápisu) na obou stranách.
         // krok109: hodnota teď NESE i velocity (dřív jen sentNote) - potřebuje
         // ji SetTuning výš, když musí "přeladit" už znějící noty (viz tam).
+        private readonly object _sentNotesLock = new();
         private readonly Dictionary<(int Channel, int Note), (int SentNote, SevenBitNumber Velocity)> _sentNotes = new();
 
         // ------------------------------------------------------------------
@@ -684,31 +694,39 @@ namespace PS150.UI.Windows
             var device = _outputDevice;
             if (device == null) return;
 
-            foreach (var key in _sentNotes.Keys.ToArray())
+            // krok129: celé pod zámkem - viz komentář u _sentNotesLock/
+            // _sentNotes výš. Klíče se čtou přes snímek (.ToArray()), ale
+            // hodnoty a Remove/zápis pod tímtéž zámkem už nemůže mezitím
+            // nikdo (přehrávací vlákno) nenápadně smazat.
+            lock (_sentNotesLock)
             {
-                var (channel, origNote) = key;
-                var (oldSentNote, velocity) = _sentNotes[key];
-                int newSentNote = origNote + newWholeSemitones;
-
-                if (newSentNote == oldSentNote) continue;
-
-                device.SendEvent(new NoteOffEvent((SevenBitNumber)oldSentNote, (SevenBitNumber)0)
+                foreach (var key in _sentNotes.Keys.ToArray())
                 {
-                    Channel = (FourBitNumber)channel
-                });
+                    if (!_sentNotes.TryGetValue(key, out var entry)) continue;   // mezitím smazáno - přeskočit
+                    var (channel, origNote) = key;
+                    var (oldSentNote, velocity) = entry;
+                    int newSentNote = origNote + newWholeSemitones;
 
-                if (newSentNote < 0 || newSentNote > 127)
-                {
-                    // Mimo rozsah MIDI not při novém ladění - notu necháme utichlou.
-                    _sentNotes.Remove(key);
-                    continue;
+                    if (newSentNote == oldSentNote) continue;
+
+                    device.SendEvent(new NoteOffEvent((SevenBitNumber)oldSentNote, (SevenBitNumber)0)
+                    {
+                        Channel = (FourBitNumber)channel
+                    });
+
+                    if (newSentNote < 0 || newSentNote > 127)
+                    {
+                        // Mimo rozsah MIDI not při novém ladění - notu necháme utichlou.
+                        _sentNotes.Remove(key);
+                        continue;
+                    }
+
+                    device.SendEvent(new NoteOnEvent((SevenBitNumber)newSentNote, velocity)
+                    {
+                        Channel = (FourBitNumber)channel
+                    });
+                    _sentNotes[key] = (newSentNote, velocity);
                 }
-
-                device.SendEvent(new NoteOnEvent((SevenBitNumber)newSentNote, velocity)
-                {
-                    Channel = (FourBitNumber)channel
-                });
-                _sentNotes[key] = (newSentNote, velocity);
             }
         }
 
@@ -765,6 +783,13 @@ namespace PS150.UI.Windows
         // WaveOutEvent. Null, dokud nic nehraje.
         private StereoMonoChannelSampleProvider? _stereoChannelStrip;
         private WaveOutEvent? _waveOut;
+
+        // krok138: hlasitost (viz SetVolume/ScaleToMidiVolume níž) se u všech
+        // bank KROMĚ GM přesunula AŽ ZA kanálový pás/ekvalizér/analyzér -
+        // stejný důvod a stejné řešení jako u AudioPlayer.Volume/VolumeStage
+        // (.mp3/.wav/.flac). Null, dokud nehraje banka s vlastním
+        // _stereoChannelStrip (tedy vždycky kromě GM - viz PlayAsync).
+        private VolumeSampleProvider? _volumeStage;
 
         /// <summary>krok104: kanálový pás levého kanálu (Gain/HPF/Gate/Comp/EQ) - stejný princip jako AudioPlayer.LeftChannelStrip. Null, dokud nic nehraje.</summary>
         public MonoChannel? LeftChannelStrip => _stereoChannelStrip?.Left;
@@ -945,6 +970,7 @@ namespace PS150.UI.Windows
                 if (sources.Count == 0)
                 {
                     _stereoChannelStrip = null;
+                    _volumeStage = null;   // krok138: GM nemá kanálový pás ani tenhle stupeň - viz výš
                 }
                 else
                 {
@@ -964,6 +990,15 @@ namespace PS150.UI.Windows
                         ? new StereoMonoChannelSampleProvider(mixed)
                         : null;
                     ISampleProvider outChain = _stereoChannelStrip ?? mixed;
+
+                    // krok138: hlasitost AŽ TEĎ, za kanálovým pásem/EQ/
+                    // analyzérem (viz _volumeStage výš) - u GM banky tahle
+                    // větev vůbec neproběhne (sources.Count == 0 tam, viz
+                    // komentář výš), takže GM zůstává jediná výjimka beze
+                    // změny (hlasitost pořád přes CC7, viz CC7-smyčka a
+                    // SetVolume níž).
+                    _volumeStage = new VolumeSampleProvider(outChain) { Volume = _masterVolumePercent / 100.0f };
+                    outChain = _volumeStage;
 
                     _waveOut = new WaveOutEvent { DesiredLatency = 200, NumberOfBuffers = 4 };
                     _waveOut.Init(new SampleToWaveProvider16(outChain));
@@ -1104,11 +1139,17 @@ namespace PS150.UI.Windows
                 });
             }
 
+            // krok138: u GM (bez _stereoChannelStrip/_volumeStage, viz výš)
+            // zůstává hlasitost jedinou cestou, jak ji vůbec ovlivnit -
+            // CC7 podle aktuálního nastavení VGA konzole, beze změny. U
+            // VŠECH ostatních bank se teď posílá napevno plný rozsah (127) -
+            // skutečnou hlasitost řídí až _volumeStage ZA kanálovým pásem/
+            // EQ/analyzérem (viz výš), ne syntéza samotná.
             for (int channel = 0; channel <= 15; channel++)
             {
-                // Počáteční hlasitost podle aktuálního nastavení VGA konzole.
+                int midiVolume = _stereoChannelStrip != null ? 127 : ScaleToMidiVolume(127);
                 _outputDevice!.SendEvent(new ControlChangeEvent(
-                    (SevenBitNumber)VolumeControlNumber, (SevenBitNumber)ScaleToMidiVolume(127))
+                    (SevenBitNumber)VolumeControlNumber, (SevenBitNumber)midiVolume)
                 {
                     Channel = (FourBitNumber)channel
                 });
@@ -1128,7 +1169,7 @@ namespace PS150.UI.Windows
             // pak zapomeneme noty z předchozího souboru a pošleme každému
             // kanálu výchozí bend včetně jemného doladění z klávesy t.
             SetPitchBendRangeOnAllChannels();
-            _sentNotes.Clear();
+            lock (_sentNotesLock) { _sentNotes.Clear(); }   // krok129: viz _sentNotesLock výš
             SendTuningBendToAllChannels();
 
             // NOVÉ: AJI. Zapomene stav z předchozího souboru a předem spočítá
@@ -1139,10 +1180,36 @@ namespace PS150.UI.Windows
 
             _playbackTask = Task.Run(() =>
             {
+                // krok129: NENÍ "using var playback" - viz vysvětlení u
+                // finally níž (pořadí vynulování _playback / Dispose()).
+                Playback? playback = null;
                 try
                 {
-                    using var playback = new Playback(midiFile.GetTimedEvents(), midiFile.GetTempoMap());
+                    playback = new Playback(midiFile.GetTimedEvents(), midiFile.GetTempoMap());
                     _playback = playback;
+
+                    // krok138oprava2: NEJISTÁ, ale levná pojistka proti hlasitému
+                    // "bliknutí" na 100 % hlasitosti u GM banky při přeskoku na
+                    // další soubor (uživatelovo hlášení - "už dost výjimečně, ale
+                    // sem tam"). Podezření: Stop() před chvílí zavřel a PlayAsync
+                    // výš zrovna ZNOVU OTEVŘEL nativní "Microsoft GS Wavetable
+                    // Synth" (GsWavetableHandle.Release+TryAcquire) - to zařízení
+                    // se při každém otevření samo interně vrací na GM výchozí
+                    // hlasitost (100). Naše CC7 (viz smyčka výš v PlayAsync) se
+                    // sice posílá HNED po otevření, ale je to nativní winmm
+                    // zařízení mimo naši kontrolu - nejde ověřit/zaručit, že
+                    // zpracuje CC7 dřív, než se stihne "usadit" po otevření.
+                    // Běžíme už na vlastním vlákně (Task.Run), takže si tu
+                    // můžeme dovolit krátce počkat a CC7 poslat ještě jednou,
+                    // těsně před prvním Start() - u ostatních bank (_volumeStage
+                    // != null) se nic neděje (SendVolumeToAllChannels je tam
+                    // beze změny no-op, viz ReassertChannelState). NENÍ to
+                    // zaručená oprava nativní race podmínky, jen levná pojistka.
+                    if (_volumeStage == null)
+                    {
+                        Thread.Sleep(20);
+                        SendVolumeToAllChannels();
+                    }
 
                     playback.EventPlayed += (sender, e) =>
                     {
@@ -1333,7 +1400,22 @@ namespace PS150.UI.Windows
                 }
                 finally
                 {
+                    // krok129: NALEZENÝ BUG (reálný pád, crash.log 2026-12-20
+                    // i 2026-12-30) - dřívější "using var playback" disposoval
+                    // playback (a tím i jeho MidiClock) HNED na konci try
+                    // bloku, ale _playback se nulovalo až POTÉ, tady ve
+                    // finally. V tom úzkém okně mezi Dispose() a
+                    // "_playback = null" mohlo jiné vlákno (Resume()/Pause()
+                    // z UI přes mezerník, viz FileBrowserWindow.
+                    // TogglePlayPause) zavolat _playback?.Start() na objektu,
+                    // co byl v tu chvíli sice pořád nenulový, ale fyzicky už
+                    // disposed -> ObjectDisposedException: "MIDI clock is
+                    // disposed.". Oprava: _playback se vynuluje NEJDŘÍV,
+                    // Dispose() až PAK - jakmile je _playback null,
+                    // _playback?.Start()/Stop() z jiného vlákna je bezpečný
+                    // no-op (žádný náhodný zásah do právě mizícího objektu).
                     _playback = null;
+                    playback?.Dispose();
                 }
             }, token);
 
@@ -1421,7 +1503,18 @@ namespace PS150.UI.Windows
         public void SetVolume(int volumePercent)
         {
             _masterVolumePercent = Math.Clamp(volumePercent, 0, 100);
-            SendVolumeToAllChannels();
+
+            // krok138: u všech bank KROMĚ GM teď hlasitost řídí _volumeStage
+            // (za kanálovým pásem/EQ/analyzérem) - u GM (_volumeStage je
+            // null, viz PlayAsync) zůstává jediná možná cesta CC7.
+            if (_volumeStage != null)
+            {
+                _volumeStage.Volume = _masterVolumePercent / 100.0f;
+            }
+            else
+            {
+                SendVolumeToAllChannels();
+            }
         }
 
         private void SendVolumeToAllChannels()
@@ -1468,7 +1561,21 @@ namespace PS150.UI.Windows
         /// </summary>
         private void ReassertChannelState()
         {
-            SendVolumeToAllChannels();
+            // krok138oprava: SendVolumeToAllChannels() posílá CC7 podle
+            // ScaleToMidiVolume (tedy přeškálované na _masterVolumePercent) -
+            // u GM je to správně (jediná cesta k hlasitosti), ale u VŠECH
+            // ostatních bank (_volumeStage != null, viz PlayAsync/SetVolume)
+            // by to teď znamenalo DVOJÍ zeslabení: jednou tady na CC7, podruhé
+            // (správně) na _volumeStage za ekvalizérem - po resetu ze souboru
+            // (SysEx/CC121, viz volající místa) by tak hlasitost nečekaně
+            // "spadla" na druhou mocninu nastavené hodnoty. Proto se tahle
+            // větev u ostatních bank úplně vynechává - jejich kanály mají CC7
+            // nastavené napevno na 127 (viz PlayAsync) a nic to nemá měnit.
+            if (_volumeStage == null)
+            {
+                SendVolumeToAllChannels();
+            }
+
             ApplyPanLayout();
             SendTuningBendToAllChannels();   // NOVÉ: i jemné doladění se po resetu obnoví
 
@@ -1585,15 +1692,20 @@ namespace PS150.UI.Windows
             // Stejná nota rozeznívaná znovu, přestože předchozí pořád zní s
             // JINÝM posunem (ladění se mezitím změnilo) - tu starou nejdřív
             // vypneme, jinak by jí nikdo nikdy neposlal NoteOff.
-            if (_sentNotes.TryGetValue((channel, note), out var previous) && previous.SentNote != sentNote)
+            // krok129: pod zámkem - viz _sentNotesLock výš (souběh s SetTuning
+            // volaným z UI vlákna).
+            lock (_sentNotesLock)
             {
-                device.SendEvent(new NoteOffEvent((SevenBitNumber)previous.SentNote, (SevenBitNumber)0)
+                if (_sentNotes.TryGetValue((channel, note), out var previous) && previous.SentNote != sentNote)
                 {
-                    Channel = noteOn.Channel
-                });
-            }
+                    device.SendEvent(new NoteOffEvent((SevenBitNumber)previous.SentNote, (SevenBitNumber)0)
+                    {
+                        Channel = noteOn.Channel
+                    });
+                }
 
-            _sentNotes[(channel, note)] = (sentNote, noteOn.Velocity);
+                _sentNotes[(channel, note)] = (sentNote, noteOn.Velocity);
+            }
 
             if (sentNote == note)
             {
@@ -1627,11 +1739,16 @@ namespace PS150.UI.Windows
 
         private void SendTunedNoteOffCore(IMidiOut device, int channel, int note, SevenBitNumber velocity)
         {
-            // Nota, kterou jsme nikdy nerozezněli (např. byla mimo rozsah),
-            // se ani nevypíná.
-            if (!_sentNotes.TryGetValue((channel, note), out var sent)) return;
-
-            _sentNotes.Remove((channel, note));
+            // krok129: pod zámkem - viz _sentNotesLock výš (souběh s
+            // SetTuning volaným z UI vlákna).
+            (int SentNote, SevenBitNumber Velocity) sent;
+            lock (_sentNotesLock)
+            {
+                // Nota, kterou jsme nikdy nerozezněli (např. byla mimo rozsah),
+                // se ani nevypíná.
+                if (!_sentNotes.TryGetValue((channel, note), out sent)) return;
+                _sentNotes.Remove((channel, note));
+            }
 
             device.SendEvent(new NoteOffEvent((SevenBitNumber)sent.SentNote, velocity)
             {
@@ -1694,6 +1811,7 @@ namespace PS150.UI.Windows
                 waveOut.Dispose();
             }
             _stereoChannelStrip = null;
+            _volumeStage = null;   // krok138
 
             _outputDevice?.Dispose();
             _outputDevice = null;

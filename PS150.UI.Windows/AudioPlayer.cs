@@ -29,6 +29,17 @@ namespace PS150.UI.Windows
         // (StereoMonoChannelSampleProvider by jinak stejně odmítl).
         private StereoMonoChannelSampleProvider? _stereoChannelStrip;
 
+        // krok137: hlasitost (viz Volume/BuildOutput níž) se aplikuje AŽ ZA
+        // kanálovým pásem/ekvalizérem/analyzérem, ne na úrovni souboru
+        // (_audioFile.Volume, jak to bylo dřív). _volumeGain se pamatuje
+        // TADY (ne jen v NAudio VolumeSampleProvideru), protože BuildOutput
+        // se volá i BEZ následného ručního znovunastavení Volume zvenčí
+        // (např. RebuildKeepingState při změně síťového cíle/ladění) - bez
+        // vlastní paměti by se hlasitost při každém takovém přestavění
+        // potichu vrátila na 100 %.
+        private float _volumeGain = 1.0f;
+        private VolumeSampleProvider? _volumeStage;
+
         /// <summary>krok88: kanálový pás levého kanálu (Gain/HPF/Gate/Comp/EQ) - null, pokud právě přehrávaný soubor není stereo.</summary>
         public MonoChannel? LeftChannelStrip => _stereoChannelStrip?.Left;
 
@@ -129,10 +140,23 @@ namespace PS150.UI.Windows
             ? TimeSpan.Zero
             : TimeSpan.FromTicks((long)(_audioFile.TotalTime.Ticks / _speedFactor));
 
+        /// <summary>
+        /// krok137: PŘESUNUTO za kanálový pás/ekvalizér/analyzér (viz
+        /// _volumeStage v BuildOutput) - dřív to bylo _audioFile.Volume,
+        /// úplně na začátku řetězce, takže ekvalizér i spektrální analyzér
+        /// viděly už ztišený signál (při nízké hlasitosti tak vycházely
+        /// neúměrně malé/zploštělé výchylky). Teď hlasitost mění jen to, co
+        /// z nich vyjde, těsně před výstupem - EQ/analyzér vidí vždycky
+        /// plnou, neztišenou úroveň souboru.
+        /// </summary>
         public float Volume
         {
-            get => _audioFile?.Volume ?? 1.0f;
-            set { if (_audioFile != null) _audioFile.Volume = Math.Clamp(value, 0f, 1f); }
+            get => _volumeGain;
+            set
+            {
+                _volumeGain = Math.Clamp(value, 0f, 1f);
+                if (_volumeStage != null) _volumeStage.Volume = _volumeGain;
+            }
         }
 
         public void Load(string filePath)
@@ -203,6 +227,13 @@ namespace PS150.UI.Windows
                 _stereoChannelStrip = new StereoMonoChannelSampleProvider(_meteringProvider);
                 postChannelStrip = _stereoChannelStrip;
             }
+
+            // krok137: hlasitost AŽ TEĎ, za kanálovým pásem/EQ/analyzérem -
+            // viz komentář u Volume výš. _volumeGain přežívá i přestavění
+            // řetězce beze změny (RebuildKeepingState), takže se hlasitost
+            // nikdy potichu nevrátí na 100 %.
+            _volumeStage = new VolumeSampleProvider(postChannelStrip) { Volume = _volumeGain };
+            postChannelStrip = _volumeStage;
 
             // 2. Výstup: síť, je-li externí zvukovka k dispozici; jinak (nebo při
             //    jakékoliv chybě) zvukovka počítače.

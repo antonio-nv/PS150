@@ -20,6 +20,7 @@ using PS150.UI.Windows.Audio;   // NOVÉ: LoopbackBridge
 using PS150.Core.Tones;
 using PS150.Core.Mixers;       // krok92: MonoChannel (meze Gain/EQ pro skutečně napojený mixpult)
 using PS150.Core.Equalizers;   // krok105: GraphicEqualizer32Band, SpectrumAnalyzer32Band (Active*Eq32/Active*Analyzer32)
+using PS150.Core.Generators;   // krok130: TestWaveform (zkušební generátor signálu, viz TestSignalPlayer)
 
 namespace PS150.UI.Windows
 {
@@ -113,6 +114,13 @@ namespace PS150.UI.Windows
         // Prototyp: zatím natvrdo stejný cíl jako _receiverWatcher.
         private readonly TimeSyncMaster _timeSyncMaster = new();
 
+        // krok130: zkušební generátor signálu (klávesa G) - viz TestSignalPlayer.
+        // Hraje mimo kanálový pás/EQ, vždy na zvukovku počítače; na ESP32 i do
+        // VU metru ho posílá univerzální _loopbackBridge stejně jako
+        // .mp3/.mid (viz komentář u OnReceiverChanged).
+        private readonly TestSignalPlayer _signalGenerator = new();
+        private bool _generatorActive = false;
+
         private readonly object _midiNotesLock = new object();
         private readonly Dictionary<(int Channel, int Note), double> _midiActiveNotes = new();
         private int[] _midiUsedChannels = Array.Empty<int>();
@@ -202,6 +210,24 @@ namespace PS150.UI.Windows
         private FormField _fDrumBank = null!;   // krok30: banka jen pro kanál D10 (bicí) u .mid - nezávislá na _fMidiBank i na živém hraní
         private FormField _fMelodicRegister = null!;   // krok31: univerzální tónový rejstřík (1-128 u SF2/OPL, krok44: přímo číslo rejstříku 1-999 u syntetiky), 0 = skutečné nástroje ze souboru
         private FormField _fDrumRegister = null!;   // krok37: totéž, ale bicí sada (kit) na kanálu D10, 0 = skutečná sada ze souboru
+
+        // krok130: pole zkušebního generátoru signálu (klávesa G) - viz
+        // RenderDashboard (řádek 7 v generátorovém režimu) a CreateFormFields.
+        private FormField _fGenWaveform = null!;
+        private FormField _fGenFreq = null!;
+        private FormField _fGenAmpl = null!;
+        private FormField _fGenPhase = null!;
+        private FormField _fGenPulseWidth = null!;
+
+        // krok136: 0 = zvukovka i ESP32 (dosavadní/výchozí chování), 1 = jen
+        // zvukovka (ESP32 se neposílají UDP pakety - viz LoopbackBridge.
+        // NetworkMuted). "Jen ESP32 bez zvukovky" NEJDE, viz komentář tam.
+        private FormField _fGenTarget = null!;
+
+        // krok135: NEGENERÁTOROVÉ pole - výběr reprobedny (L/P) pro
+        // NetworkOutputMode.SplitBandsPerCabinet, viz CreateFormFields a
+        // RenderDashboard (sdílená, ne generátorová část řádku 7).
+        private FormField _fCabinetChannel = null!;
 
         // krok16: rejstřík = banka + číslo, stejná pole jako všechno ostatní (Tab, kolečko, +/-, číslice, Enter).
         // Pole jsou přidána AŽ ZA ostatní, aby pořadí Tab odpovídalo pořadí na obrazovce.
@@ -757,6 +783,8 @@ namespace PS150.UI.Windows
 
             _loopbackBridge.Dispose();
 
+            _signalGenerator.Dispose();   // krok130
+
             _audioPlayer.Stop();
             _audioPlayer.Dispose();
             _midiPlayer.Stop();
@@ -981,6 +1009,60 @@ namespace PS150.UI.Windows
                 else _audioPlayer.Play();
             }
         }
+
+        /// <summary>
+        /// krok130: zapne/vypne zkušební generátor signálu (klávesa G). Při
+        /// zapnutí se přehrávaný soubor jen POZASTAVÍ (stejně jako normální
+        /// pauza, ne Stop()) - poloha v souboru zůstane zachovaná, ať oba
+        /// výstupy nehrají na zvukovku najednou. Generátor běží SOUBĚŽNĚ s
+        /// _loopbackBridge (ten je nezávislý na tom, co zrovna hraje) - na
+        /// ESP32 i do VU metru jde automaticky, bez zvláštního zapojení (viz
+        /// TestSignalPlayer).
+        /// </summary>
+        private void ToggleGenerator()
+        {
+            _generatorActive = !_generatorActive;
+
+            if (_generatorActive)
+            {
+                _isPaused = true;
+                if (_isMidiMode) _midiPlayer.Pause(); else _audioPlayer.Pause();
+
+                _signalGenerator.Play();
+            }
+            else
+            {
+                _signalGenerator.Stop();
+
+                // krok136: při vypnutí generátoru se "Cíl" vždycky vrátí na
+                // "zvukovka i ESP32" - jinak by normální přehrávání souboru/
+                // MIDI po přepnutí z generátoru mohlo zůstat omylem umlčené
+                // na síti, aniž by to bylo z obrazovky vůbec vidět (pole
+                // "Cíl" se zobrazuje jen v generátorovém režimu).
+                _loopbackBridge.NetworkMuted = false;
+            }
+
+            // Mění se obsah/šířka řádku 7 - stejný důvod jako u ostatních
+            // přepínačů (A/E/I/P), viz jejich komentáře.
+            _grid.Clear();
+        }
+
+        /// <summary>krok130: krátký popisek tvaru pro řádek 7 v generátorovém režimu (viz RenderDashboard).</summary>
+        private static string GeneratorWaveformAbbrev(TestWaveform waveform) => waveform switch
+        {
+            TestWaveform.PinkNoise => "Růž šum",
+            TestWaveform.WhiteNoise => "Bíl šum",
+            TestWaveform.Sine => "Sinus",
+            TestWaveform.Sawtooth => "Pila",
+            TestWaveform.Triangle => "Trojúh",
+            TestWaveform.TrapezoidTriangle => "Lom.troj",
+            TestWaveform.Pulse => "Puls",
+            TestWaveform.Square => "Obdélník",
+            _ => "?"
+        };
+
+        /// <summary>krok135: krátký popisek vybrané reprobedny (0=L/1=P) pro řádek 7 (viz RenderDashboard).</summary>
+        private static string CabinetChannelAbbrev(int channel) => channel == 0 ? "Levý" : "Pravý";
 
         private void ChangeVolume(int delta)
         {
@@ -1247,6 +1329,13 @@ namespace PS150.UI.Windows
                     _analyzerPreEq = !_analyzerPreEq;
                     ApplyActiveBandTable();
                     _grid.Clear();
+                    break;
+
+                case Key.G:
+                    // krok130: zapnout/vypnout zkušební generátor signálu (šumy/
+                    // sinus/pila/trojúhelník/lomený trojúhelník/puls/obdélník) -
+                    // viz ToggleGenerator.
+                    ToggleGenerator();
                     break;
 
                 case Key.R:
@@ -1657,6 +1746,81 @@ namespace PS150.UI.Windows
             pDrmNum.OnTypedCommit = v => ToggleTypedDrmRegister((int)Math.Round(v));
             pDrmNum.OnStepCommit = v => StepRegister(_selLiveDrmBank, (int)Math.Round(v));   // krok70: +/- přepne rovnou, bez Enter
             _fLiveDrmNumber = _form.Add(pDrmNum);
+
+            // ---- krok130: zkušební generátor signálu (klávesa G) - viz
+            // TestSignalPlayer a RenderDashboard (řádek 7 v generátorovém
+            // režimu). Pole míří přímo na _signalGenerator, ne na settings -
+            // nastavení se zatím NEUKLÁDÁ mezi spuštěními (je to kalibrační
+            // nástroj, ne přehrávač). ----
+            var pGenWaveform = Parameter.Number(
+                "Tvar", "", 0, 7, 0, new[] { 1.0, 1.0, 1.0 },
+                () => (double)_signalGenerator.Waveform,
+                v => _signalGenerator.Waveform = (TestWaveform)(int)Math.Round(v),
+                defaultValue: 2.0);   // '*' vrátí na sinus
+            _fGenWaveform = _form.Add(pGenWaveform);
+
+            var pGenFreq = Parameter.Number(
+                "Kmit", "Hz", 1.0, 20000.0, 1, new[] { 0.1, 1.0, 100.0 },
+                () => _signalGenerator.FrequencyHz,
+                v => _signalGenerator.FrequencyHz = v,
+                defaultValue: 1000.0);
+            _fGenFreq = _form.Add(pGenFreq);
+
+            // krok133: na uživatelovo přání rozsah až 1000 % (= 10.0 = +20dB) -
+            // záměrné přebuzení nad 0dBFS, k pozorování přetížení/klipování
+            // na osciloskopu i na VU metru (viz TestSignalSampleProvider.Amplitude).
+            var pGenAmpl = Parameter.Number(
+                "Ampl", "%", 0, 1000, 0, new[] { 1.0, 10.0, 100.0 },
+                () => _signalGenerator.Amplitude * 100.0,
+                v => _signalGenerator.Amplitude = v / 100.0,
+                defaultValue: 50.0);   // '*' vrátí na polovinu rozsahu (bezpečnější výchozí než naplno)
+            _fGenAmpl = _form.Add(pGenAmpl);
+
+            // krok130: u periodických tvarů stupně (-180..+180, fázový posuv P
+            // vůči L), u šumů STEJNÉ pole jako ms zpoždění P vůči L (viz
+            // TestSignalSampleProvider.PhaseOrDelay a RenderDashboard, kde se
+            // podle aktuálního tvaru mění jen popisek/jednotka, ne rozsah pole).
+            var pGenPhase = Parameter.Number(
+                "Fáz", "", -180.0, 180.0, 1, new[] { 0.1, 1.0, 10.0 },
+                () => _signalGenerator.PhaseOrDelay,
+                v => _signalGenerator.PhaseOrDelay = v,
+                showSign: true,
+                defaultValue: 0.0);
+            _fGenPhase = _form.Add(pGenPhase);
+
+            var pGenPulseWidth = Parameter.Number(
+                "Šíř", "ms", 0.0, 500.0, 1, new[] { 0.1, 1.0, 10.0 },
+                () => _signalGenerator.PulseWidthMs,
+                v => _signalGenerator.PulseWidthMs = v,
+                defaultValue: 10.0);
+            _fGenPulseWidth = _form.Add(pGenPulseWidth);
+
+            // krok136: kam generátor posílá výstup - viz _fGenTarget výš a
+            // LoopbackBridge.NetworkMuted. Zámerně JEN v generátorovém
+            // režimu (ToggleGenerator při vypnutí vrací NetworkMuted zpátky
+            // na false, ať normální přehrávání souboru/MIDI vždycky jde na
+            // ESP32 beze změny).
+            var pGenTarget = Parameter.Number(
+                "Cíl", "", 0, 1, 0, new[] { 1.0, 1.0, 1.0 },
+                () => _loopbackBridge.NetworkMuted ? 1.0 : 0.0,
+                v => _loopbackBridge.NetworkMuted = v >= 0.5,
+                defaultValue: 0.0);   // 0 = zvukovka i ESP32
+            _fGenTarget = _form.Add(pGenTarget);
+
+            // krok135: VÝHYBKA/SMĚROVÁNÍ SE Z GENERÁTORU ODSTRANILA - teď je to
+            // vlastnost celé výstupní (síťové) trasy v LoopbackBridge
+            // (NetworkOutputMode, natvrdo v kódu), platí tedy stejně pro
+            // generátor i pro přehrávaný soubor i pro cokoliv jiného, co
+            // Windows zrovna hraje. Jediná část té volby, co zůstává
+            // zadávacím polem (ne natvrdo), je "Repro" níž - který kanál
+            // (reprobednu) posíláme na JEDINÉ fyzicky dostupné ESP32, dokud
+            // nemáme druhé (viz NetworkOutputMode.SplitBandsPerCabinet).
+            var pCabinetChannel = Parameter.Number(
+                "Repro", "", 0, 1, 0, new[] { 1.0, 1.0, 1.0 },
+                () => (double)_loopbackBridge.CabinetChannel,
+                v => _loopbackBridge.CabinetChannel = (int)Math.Round(v),
+                defaultValue: 0.0);   // 0 = levý
+            _fCabinetChannel = _form.Add(pCabinetChannel);
 
             // ---- krok77/78: zkušební pole pro náhled mixpultu - jen Fader/8 kanálových
             // polí jsou SKUTEČNÁ zadávací pole, označení vstupu/matrixu zůstává jen
@@ -2342,38 +2506,67 @@ namespace PS150.UI.Windows
                 Segment(suffix, ConsoleColor.Cyan);
             }
 
-            Segment($" {timeStr}  ", ConsoleColor.Cyan);
-            WriteField(_fVolume, "Vol ", "%  ");
-
-            if (_isMidiMode)
+            if (_generatorActive)
             {
-                WriteField(_fDrums, "Bicí ", "  ");
+                // krok130: generátorový režim nahrazuje celou "souborovou" část
+                // řádku 7 (čas/Vol/Bicí/T/A4/AJI/MidB...) - výstup (Vystup:/
+                // Metr:) a chybová/nápovědní část dole zůstávají společné,
+                // viz konec metody.
+                Segment(" GENERÁTOR  ", ConsoleColor.Magenta);
+                WriteField(_fGenWaveform, "Tvar", "");
+                Segment(GeneratorWaveformAbbrev(_signalGenerator.Waveform) + "  ", ConsoleColor.Yellow);
+                WriteField(_fGenFreq, "Kmit ", "Hz  ");
+                WriteField(_fGenAmpl, "Ampl ", "%  ");
+
+                bool isNoiseWave = _signalGenerator.Waveform == TestWaveform.PinkNoise
+                    || _signalGenerator.Waveform == TestWaveform.WhiteNoise;
+                WriteField(_fGenPhase, isNoiseWave ? "Zpožd " : "Fáz ", isNoiseWave ? "ms  " : "°  ");
+
+                if (_signalGenerator.Waveform == TestWaveform.Pulse)
+                {
+                    WriteField(_fGenPulseWidth, "Šíř ", "ms  ");
+                }
+
+                WriteField(_fGenTarget, "Cíl ", "");
+                Segment((_loopbackBridge.NetworkMuted ? "Jen zvukovka" : "Zvukovka+ESP32") + "  ", ConsoleColor.Yellow);
+
+                Segment("G=vypnout  ", ConsoleColor.DarkGray);
             }
-
-            // krok29: pole "Lad" zrušeno - T a A4 se zobrazují vždy.
-            // krok38: na přání zkráceno "T " -> "T" a "st  " -> "  " (ušetří
-            // místo na řádku stavového řádku, kam se teď vejde i DrmR).
-            // krok71: přepočet na centy (žlutý "+800,0c") úplně zrušen - na
-            // formulář 121 znaků se s ním nevešel bicí rejstřík (DrmR).
-            WriteField(_fTranspose, "T", "  ");
-            WriteField(_fA4, "A4 ", "Hz  ");
-
-            WriteField(_fAji, "AJI ", "  ");
-
-            if (_isMidiMode)
+            else
             {
-                WriteField(_fMidiBank, "MidB ", "  ");   // krok28: banka/engine pro .mid (netbicí kanály) - nezávislá na živém hraní
-                WriteField(_fMelodicRegister, "UniR ", "  ");   // krok31: univerzální tónový rejstřík (0 = skutečné nástroje ze souboru)
-                WriteField(_fDrumBank, "DrmB ", "  ");   // krok30: totéž, jen pro kanál D10 (bicí)
-                WriteField(_fDrumRegister, "DrmR ", "  ");   // krok37: bicí sada/kit (0 = skutečná sada ze souboru)
-            }
+                Segment($" {timeStr}  ", ConsoleColor.Cyan);
+                WriteField(_fVolume, "Vol ", "%  ");
 
-            if (_isMidiMode && _midiPlayer.AjiEnabled)
-            {
-                string ajiText = _midiPlayer.AjiAvailable
-                    ? $"{PS150.Core.AjiPlanner.TemperamentLabel}: {_midiPlayer.AjiStatusText}"
-                    : "bez analyzy";
-                Segment(ajiText + "  ", ConsoleColor.Cyan);
+                if (_isMidiMode)
+                {
+                    WriteField(_fDrums, "Bicí ", "  ");
+                }
+
+                // krok29: pole "Lad" zrušeno - T a A4 se zobrazují vždy.
+                // krok38: na přání zkráceno "T " -> "T" a "st  " -> "  " (ušetří
+                // místo na řádku stavového řádku, kam se teď vejde i DrmR).
+                // krok71: přepočet na centy (žlutý "+800,0c") úplně zrušen - na
+                // formulář 121 znaků se s ním nevešel bicí rejstřík (DrmR).
+                WriteField(_fTranspose, "T", "  ");
+                WriteField(_fA4, "A4 ", "Hz  ");
+
+                WriteField(_fAji, "AJI ", "  ");
+
+                if (_isMidiMode)
+                {
+                    WriteField(_fMidiBank, "MidB ", "  ");   // krok28: banka/engine pro .mid (netbicí kanály) - nezávislá na živém hraní
+                    WriteField(_fMelodicRegister, "UniR ", "  ");   // krok31: univerzální tónový rejstřík (0 = skutečné nástroje ze souboru)
+                    WriteField(_fDrumBank, "DrmB ", "  ");   // krok30: totéž, jen pro kanál D10 (bicí)
+                    WriteField(_fDrumRegister, "DrmR ", "  ");   // krok37: bicí sada/kit (0 = skutečná sada ze souboru)
+                }
+
+                if (_isMidiMode && _midiPlayer.AjiEnabled)
+                {
+                    string ajiText = _midiPlayer.AjiAvailable
+                        ? $"{PS150.Core.AjiPlanner.TemperamentLabel}: {_midiPlayer.AjiStatusText}"
+                        : "bez analyzy";
+                    Segment(ajiText + "  ", ConsoleColor.Cyan);
+                }
             }
 
             // NOVÉ: vždy viditelný stavový text, kam zvuk skutečně jde - dřív
@@ -2393,6 +2586,18 @@ namespace PS150.UI.Windows
                 // ověření, že _timeSyncMaster vůbec běží a vysílá (přesný
                 // odhad posunu je vidět v sériovém logu ESP32, řádky "TIMESYNC").
                 Segment($"Sync #{_timeSyncMaster.LastSentSequence}  ", ConsoleColor.DarkGreen);
+
+                // krok135: "Repro" (který kanál/reprobednu posíláme na JEDINÉ
+                // fyzicky dostupné ESP32) dává smysl zobrazovat/nastavovat
+                // jen v NetworkOutputMode.SplitBandsPerCabinet - v ostatních
+                // režimech (PlainStereo/SplitBandsOneEsp) jde vždycky celý
+                // pár kanálů najednou, není co vybírat. Platí nezávisle na
+                // tom, jestli zrovna hraje generátor nebo soubor.
+                if (LoopbackBridge.CurrentOutputMode == NetworkOutputMode.SplitBandsPerCabinet)
+                {
+                    WriteField(_fCabinetChannel, "Repro ", "");
+                    Segment(CabinetChannelAbbrev(_loopbackBridge.CabinetChannel) + "  ", ConsoleColor.Yellow);
+                }
             }
             else
             {
@@ -2937,13 +3142,18 @@ namespace PS150.UI.Windows
                 {
                     double freq = EqBandFreqHz[band];
                     string label = NoteName(freq) + ", " + FormatFreqCompact(freq);
-                    // krok96: skutečná hladina tohoto pásma (za ekvalizérem, z
-                    // reálného spektrálního analyzéru) - místo dřívějšího
-                    // opakovaného _leftDb (to byl jen náhled/placeholder, stejná
-                    // hodnota na každém řádku). Když zrovna nehraje stereo soubor,
-                    // LeftAnalyzer32 je null a metr spadne zpátky na _leftDb, ať
-                    // formulář dál "žije" i bez reálného měření.
-                    double bandDb = ActiveLeftAnalyzer32?.GetBandLevelDb(band) ?? _leftDb;
+                    // krok96/137: skutečná hladina tohoto pásma (za ekvalizérem,
+                    // z reálného spektrálního analyzéru). Když zrovna nehraje
+                    // stereo soubor (nebo hraje přes GM banku - Microsoft GS
+                    // Wavetable Synth, viz GmPianoMidiPlayer - ta jde mimo
+                    // kanálový pás úplně), LeftAnalyzer32 je null - DŘÍV se tu
+                    // místo toho ukazovala _leftDb (hlavní VU metr z
+                    // _loopbackBridge), což u GM banky vypadalo jako "chaotické"
+                    // hodnoty na všech 32 pásmech najednou (ve skutečnosti to
+                    // byla jen opakovaná CELKOVÁ hlasitost loopbacku, ne
+                    // pásmová data - zavádějící). Správně, když NENÍ co měřit,
+                    // je ticho (-120dB), ne cizí hodnota odjinud.
+                    double bandDb = ActiveLeftAnalyzer32?.GetBandLevelDb(band) ?? -120.0;
                     DrawMeterBar(bandDb, 40, label);
                     DrawFaderBarField(_fEqBandGain[band], 18, -12.0, 12.0, "dB");
                     _grid.ResetColor();
@@ -3012,12 +3222,13 @@ namespace PS150.UI.Windows
                     double freq = EqBandFreqHz[band];
                     string label = NoteName(freq) + ", " + FormatFreqCompact(freq);
 
-                    // krok96: stejné jako u mono formuláře výš - skutečná hladina
-                    // tohoto pásma z reálného analyzéru, zvlášť pro levý a pravý
-                    // kanál (za ekvalizérem), místo dřívějšího opakovaného _leftDb/
-                    // _rightDb.
-                    double bandDbL = ActiveLeftAnalyzer32?.GetBandLevelDb(band) ?? _leftDb;
-                    double bandDbR = ActiveRightAnalyzer32?.GetBandLevelDb(band) ?? _rightDb;
+                    // krok96/137: stejné jako u mono formuláře výš - skutečná
+                    // hladina tohoto pásma z reálného analyzéru, zvlášť pro
+                    // levý a pravý kanál (za ekvalizérem) - ticho (-120dB),
+                    // ne _leftDb/_rightDb (loopback), když zrovna není co
+                    // měřit (viz komentář u RenderEqBands).
+                    double bandDbL = ActiveLeftAnalyzer32?.GetBandLevelDb(band) ?? -120.0;
+                    double bandDbR = ActiveRightAnalyzer32?.GetBandLevelDb(band) ?? -120.0;
 
                     DrawMeterBar(bandDbL, 40, label);
                     DrawFaderBarField(_fEqBandGainL[band], 18, -12.0, 12.0, "dB");
