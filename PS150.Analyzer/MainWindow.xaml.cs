@@ -330,6 +330,81 @@ namespace PS150.Analyzer
         private string AnalyzeBellSubAndHarmonics(double[] freqs, double[] dbs, out System.Collections.Generic.List<(double Ratio, double Amp)> harmonics)
             => AnalyzeDominantAndPartials(freqs, dbs, "ZVON", -70.0, out harmonics);
 
+        // krok34: tolerance (v centech) a strop na čitatele/jmenovatele pro
+        // hledání "hezkých" zlomků (viz TrySimplestFractionInInterval níž) -
+        // ±45 centů je STEJNÁ hodnota, jakou už kód používal na shlukování
+        // naměřených poměrů napříč sekvencí (clusterToleranceCents v
+        // ExportAmplitudeEnvelopeMethod) - schválně stejné číslo, ať se obě
+        // tolerance (shlukování i zlomky) chovají konzistentně. Strop 9 podle
+        // dohody - zvyš na 13 (nebo jinam), pokud se 9 ukáže v praxi jako
+        // zbytečně přísné (málo zlomků se "trefí").
+        private const double FractionSnapToleranceCents = 45.0;
+        private const int FractionMaxTerm = 9;
+
+        // krok34: nejjednodušší zlomek p/q (čitatel i jmenovatel <= maxTerm)
+        // ležící v intervalu [lo, hi] - založeno na řetězových zlomcích /
+        // Stern-Brocotově stromu. Teorie: nejlepší racionální aproximace
+        // čísla jsou vždy konvergenty jeho řetězového zlomku, žádný jiný
+        // zlomek se stejným nebo menším jmenovatelem není blíž. Místo
+        // zlomkování JEDNOHO naměřeného čísla se tu rovnou hledá nejjednodušší
+        // zlomek konzistentní s CELÝM intervalem okolo něj (±tolerance v
+        // centech) - díky tomu při opakovaných měřeních téhož alikvotu
+        // (mírně jiný šum pokaždé) vyjde POKAŽDÉ stejný zlomek, dokud se
+        // měření nedostane za hranici sousední "Fareyho" frakce.
+        // Vrátí false, pokud by čitatel NEBO jmenovatel musely být > maxTerm
+        // (poměr není v daném omezení žádný jednoduchý zlomek).
+        private static bool TrySimplestFractionInInterval(double lo, double hi, int maxTerm, out long p, out long q)
+        {
+            const double eps = 1e-9;
+            p = 0; q = 0;
+
+            if (lo > hi) (lo, hi) = (hi, lo);
+            if (lo <= 0) return false;   // poměry k dominantě jsou vždy kladné
+
+            double ceilLo = Math.Ceiling(lo - eps);
+            if (ceilLo <= hi + eps)
+            {
+                if (ceilLo > maxTerm) return false;
+                p = (long)ceilLo;
+                q = 1;
+                return true;
+            }
+
+            long a = (long)Math.Floor(lo + eps);
+            if (!TrySimplestFractionInInterval(1.0 / (hi - a), 1.0 / (lo - a), maxTerm, out long pInner, out long qInner))
+                return false;
+
+            long pResult = a * pInner + qInner;
+            long qResult = pInner;
+            if (pResult > maxTerm || qResult > maxTerm) return false;
+
+            p = pResult;
+            q = qResult;
+            return true;
+        }
+
+        // krok34: poměr vyjádřený i jako zlomek (když v toleranci existuje) -
+        // varhanáři/varhaníci značí alikvoty/mutace běžně zlomkem (Kvinta
+        // 2 2/3', Tercie 1 3/5', Septima 1 1/7'...), ne desetinným číslem,
+        // proto je zlomek (když se najde) na prvním místě a desetinné číslo
+        // (vždy, pro kontrolu přesnosti) za ním v závorce.
+        private static string FormatRatioWithFraction(double ratio, double toleranceCents = FractionSnapToleranceCents, int maxTerm = FractionMaxTerm)
+        {
+            if (ratio <= 0) return ratio.ToString("F3", CultureInfo.InvariantCulture);
+
+            double lo = ratio * Math.Pow(2.0, -toleranceCents / 1200.0);
+            double hi = ratio * Math.Pow(2.0, toleranceCents / 1200.0);
+
+            if (TrySimplestFractionInInterval(lo, hi, maxTerm, out long p, out long q))
+            {
+                return q == 1
+                    ? string.Format(CultureInfo.InvariantCulture, "{0} ({1:F3}×)", p, ratio)
+                    : string.Format(CultureInfo.InvariantCulture, "{0}/{1} ({2:F3}×)", p, q, ratio);
+            }
+
+            return string.Format(CultureInfo.InvariantCulture, "{0:F3}× (bez zlomku ≤{1})", ratio, maxTerm);
+        }
+
         // krok32/33: společné jádro pro VARHANY i ZVON - najde dominantu v
         // okolí vybrané noty (±50 centů), vezme VŠECHNA lokální maxima v
         // celém spektru (nižší i vyšší než dominanta, soudělná i nesoudělná),
@@ -368,11 +443,15 @@ namespace PS150.Analyzer
             // stovek harmonických ze šumu - ne jejich poměr k dominantě.
             const int maxPartialCount = 24;
 
+            // krok34: řazení NECHÁNO podle síly (OrderByDescending(Db)) - dřív
+            // se tu ještě přerovnávalo vzestupně podle poměru/kmitočtu
+            // (.OrderBy(p => p.Ratio)), ale to bylo na přání zrušeno: pořadí
+            // v tabulce má odpovídat tomu, co je slyšet nejvíc, ne tomu, co
+            // je nejníž/nejvýš v kmitočtu.
             var allRatios = pikes
                 .Select(p => (Ratio: p.Freq / fMax, Db: p.Db))
                 .OrderByDescending(p => p.Db)
                 .Take(maxPartialCount)
-                .OrderBy(p => p.Ratio)
                 .ToList();
 
             if (allRatios.Count == 0)
@@ -398,6 +477,13 @@ namespace PS150.Analyzer
                 harmonics.Add((ratios[i], amps[i]));
             }
 
+            // krok34: stejné poměry i jako zlomky (viz FormatRatioWithFraction
+            // výš) - jen informační komentář pro oči/varhaníka, čísla v
+            // ratiosLine níž (skutečná PartialRatios pro preset) zůstávají
+            // beze změny, plná nezaokrouhlená desetinná přesnost.
+            string fracLine = "// Zlomky (info):    " +
+                string.Join(" | ", ratios.Select(r => FormatRatioWithFraction(r)));
+
             string ratiosLine = "PartialRatios    = new[] { " +
                 string.Join(", ", ratios.Select(r => r.ToString("F3", CultureInfo.InvariantCulture))) + " },";
             string ampsLine = "PartialAmplitudes = new[] { " +
@@ -408,7 +494,7 @@ namespace PS150.Analyzer
             return string.Format(CultureInfo.InvariantCulture,
                 "[{0}] DOMINANTA = {1:F2} Hz ({2:F1} dBFS) | lokálních maxim ve spektru: {3}, použito nejsilnějších: {4}\n",
                 modeLabel, fMax, mainPeak.Db, pikes.Count, allRatios.Count) +
-                   ratiosLine + "\n" + ampsLine + "\n" + dbLine;
+                   fracLine + "\n" + ratiosLine + "\n" + ampsLine + "\n" + dbLine;
         }
 
         // krok23: MIDI nota -> frekvence (A4 = 440 Hz = MIDI 69).
@@ -683,6 +769,8 @@ namespace PS150.Analyzer
             sbFlat.AppendLine(string.Format(CultureInfo.InvariantCulture, "            Number = {0},", number));
             if (isBellMode)
                 sbFlat.AppendLine("            Instrument = InstrumentType.Bell,");
+            sbFlat.AppendLine("            // Zlomky (info): " +
+                string.Join(" | ", only.Harmonics.Select(h => FormatRatioWithFraction(h.Ratio))));
             sbFlat.AppendLine("            PartialRatios = new[] { " +
                 string.Join(", ", only.Harmonics.Select(h => h.Ratio.ToString("F3", CultureInfo.InvariantCulture))) + " },");
             sbFlat.AppendLine("            PartialAmplitudes = new[] { " +
@@ -781,6 +869,11 @@ namespace PS150.Analyzer
             sb.AppendLine("        {");
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "            Name = \"{0}\",", name));
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "            Number = {0},", number));
+            // krok34: zlomky ze zprůměrovaného poměru KAŽDÉHO shluku - tolerance
+            // intervalu je schválně STEJNÁ clusterToleranceCents, kterou už
+            // použilo samotné shlukování výš, ať je to konzistentní.
+            sb.AppendLine("            // Zlomky (info): " +
+                string.Join(" | ", unionRatios.Select(r => FormatRatioWithFraction(r, clusterToleranceCents, FractionMaxTerm))));
             sb.AppendLine("            PartialRatios = new[] { " +
                 string.Join(", ", unionRatios.Select(r => r.ToString("F3", CultureInfo.InvariantCulture))) + " },");
             sb.AppendLine("            AmplitudeEnvelope = new PartialBreakpoint[]");
