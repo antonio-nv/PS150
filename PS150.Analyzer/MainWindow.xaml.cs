@@ -22,7 +22,6 @@ namespace PS150.Analyzer
         private int _fftSize = 8192;
         private float[] _sampleBuffer = new float[8192];
         private int _bufferIndex = 0;
-        private float _maxPeak = 0;
 
         private DateTime _lastRenderTime = DateTime.MinValue;
         private bool _waitForSnap = false;
@@ -191,7 +190,15 @@ namespace PS150.Analyzer
         private void UpdateHelmholtzLabel()
         {
             if (TxtHelmholtz == null) return; // při startu, než se XAML dotáhne
-            TxtHelmholtz.Text = "= " + FormatHelmholtz(GetSelectedMidiNote());
+
+            // krok35: na přání doplněn i kmitočet v Hz vedle číselné oktávy
+            // (ComboOctave, -1..9) a čárkovaného značení (FormatHelmholtz) -
+            // všechny tři způsoby pohromadě, ať se dá oktáva trefit podle oka
+            // přímo proti vodorovné ose grafu (ta je taky v Hz), ne jen odhadem.
+            int midiNote = GetSelectedMidiNote();
+            double freqHz = MidiNoteToFrequency(midiNote);
+            TxtHelmholtz.Text = string.Format(CultureInfo.InvariantCulture,
+                "= {0} ({1:F1} Hz)", FormatHelmholtz(midiNote), freqHz);
         }
 
         // krok24: MIDI číslo z vybrané noty/oktávy (C4 = střední C = 60, stejně jako v Core).
@@ -469,6 +476,68 @@ namespace PS150.Analyzer
             var relDbs = allRatios.Select(p => p.Db - maxDb).ToList();
             var amps = relDbs.Select(db => Math.Pow(10.0, db / 20.0)).ToList();
 
+            // krok36: sloučení píků, co padnou na STEJNÝ jednoduchý zlomek
+            // (stejná tolerance/strop jako FormatRatioWithFraction výš) - u
+            // skutečné píšťaly jde skoro jistě o víc detekcí jednoho a téhož
+            // alikvotu (šum/rozmazání FFT), u bohatšího zdroje (chór/ensemble,
+            // viz Casio STRINGS) o vážně samostatné, těsně rozladěné kopie -
+            // v obou případech ale pro přehlednou tabulku/preset stačí JEDEN
+            // řádek na zlomek. Poměr sloučeného řádku = vážený průměr (váha =
+            // amplituda) přes všechny sloučené položky - přesnější než kterýkoli
+            // z nich samotný. Amplituda = NEJSILNĚJŠÍ z nich (ne součet - u
+            // skutečné píšťaly by součet stejný alikvot uměle nafoukl). Položky
+            // BEZ jednoduchého zlomku v toleranci zůstávají samostatné beze
+            // změny.
+            var fractionGroups = new System.Collections.Generic.Dictionary<(long P, long Q), System.Collections.Generic.List<int>>();
+            var unsnappedIndices = new System.Collections.Generic.List<int>();
+            for (int i = 0; i < ratios.Count; i++)
+            {
+                double fracLo = ratios[i] * Math.Pow(2.0, -FractionSnapToleranceCents / 1200.0);
+                double fracHi = ratios[i] * Math.Pow(2.0, FractionSnapToleranceCents / 1200.0);
+                if (TrySimplestFractionInInterval(fracLo, fracHi, FractionMaxTerm, out long fp, out long fq))
+                {
+                    var fracKey = (fp, fq);
+                    if (!fractionGroups.TryGetValue(fracKey, out var members))
+                    {
+                        members = new System.Collections.Generic.List<int>();
+                        fractionGroups[fracKey] = members;
+                    }
+                    members.Add(i);
+                }
+                else
+                {
+                    unsnappedIndices.Add(i);
+                }
+            }
+
+            var mergedRatios = new System.Collections.Generic.List<double>();
+            var mergedAmps = new System.Collections.Generic.List<double>();
+            foreach (var group in fractionGroups.Values)
+            {
+                double weightSum = 0.0, ratioWeighted = 0.0, bestAmp = 0.0;
+                foreach (int idx in group)
+                {
+                    weightSum += amps[idx];
+                    ratioWeighted += ratios[idx] * amps[idx];
+                    bestAmp = Math.Max(bestAmp, amps[idx]);
+                }
+                mergedRatios.Add(weightSum > 0.0 ? ratioWeighted / weightSum : group.Select(idx => ratios[idx]).Average());
+                mergedAmps.Add(bestAmp);
+            }
+            foreach (int idx in unsnappedIndices)
+            {
+                mergedRatios.Add(ratios[idx]);
+                mergedAmps.Add(amps[idx]);
+            }
+
+            // zpátky seřadit podle síly - sloučením se pořadí rozhodilo.
+            var mergedOrder = Enumerable.Range(0, mergedRatios.Count)
+                .OrderByDescending(i => mergedAmps[i])
+                .ToList();
+            ratios = mergedOrder.Select(i => mergedRatios[i]).ToList();
+            amps = mergedOrder.Select(i => mergedAmps[i]).ToList();
+            relDbs = amps.Select(a => 20.0 * Math.Log10(Math.Max(a, 1e-6))).ToList();
+
             // krok26/32: totéž, co ratiosLine/ampsLine níž potřebují na výpis, ale
             // ve strukturované podobě pro volajícího (sekvence/export).
             harmonics = new System.Collections.Generic.List<(double Ratio, double Amp)>();
@@ -492,8 +561,8 @@ namespace PS150.Analyzer
                 string.Join(" | ", relDbs.Select(db => db.ToString("F1", CultureInfo.InvariantCulture)));
 
             return string.Format(CultureInfo.InvariantCulture,
-                "[{0}] DOMINANTA = {1:F2} Hz ({2:F1} dBFS) | lokálních maxim ve spektru: {3}, použito nejsilnějších: {4}\n",
-                modeLabel, fMax, mainPeak.Db, pikes.Count, allRatios.Count) +
+                "[{0}] DOMINANTA = {1:F2} Hz ({2:F1} dBFS) | lokálních maxim ve spektru: {3}, použito nejsilnějších: {4}, po sloučení stejných zlomků: {5}\n",
+                modeLabel, fMax, mainPeak.Db, pikes.Count, allRatios.Count, ratios.Count) +
                    fracLine + "\n" + ratiosLine + "\n" + ampsLine + "\n" + dbLine;
         }
 
@@ -1019,6 +1088,19 @@ namespace PS150.Analyzer
 
 
 
+        // krok37: VU metr dřív dostával špičku spočítanou přes CELÉ FFT okno
+        // (_maxPeak, resetované jen v OnAudioDataAvailable při každém novém
+        // _fftSize vzorků) - u rychlého okna (0,18 s) to nevadilo, ale u
+        // pomalých (1,48 s "Standard Břitva") se VU metr prakticky zasekával
+        // na skoro vteřinu, takže nešlo podle něj včas trefit hlasitost.
+        // Teď běží úplně NEZÁVISLE na velikosti FFT okna - aktualizuje se
+        // pevně každých VuUpdateIntervalSamples vzorků (50 ms = 20x/s),
+        // bez ohledu na to, kdy/jak velké FFT okno se zrovna plní.
+        private const int VuUpdateIntervalMs = 50;
+        private const int VuUpdateIntervalSamples = SampleRate * VuUpdateIntervalMs / 1000;
+        private float _vuPeak = 0f;
+        private int _vuSampleCounter = 0;
+
         private void OnAudioDataAvailable(object? sender, WaveInEventArgs e)
         {
             for (int i = 0; i < e.BytesRecorded; i += 2)
@@ -1027,7 +1109,17 @@ namespace PS150.Analyzer
                 float floatSample = sample / 32768.0f;
 
                 float absSample = Math.Abs(floatSample);
-                if (absSample > _maxPeak) _maxPeak = absSample;
+
+                // krok37: rychlý, na FFT oknu nezávislý VU metr - viz komentář výš.
+                if (absSample > _vuPeak) _vuPeak = absSample;
+                _vuSampleCounter++;
+                if (_vuSampleCounter >= VuUpdateIntervalSamples)
+                {
+                    _vuSampleCounter = 0;
+                    float vuPeakSnapshot = _vuPeak;
+                    _vuPeak = 0f;
+                    UpdateVuMeter(vuPeakSnapshot);
+                }
 
                 // Pokud jsme zmáčkli SNAP, okamžitě zahodíme stará data
                 if (_waitForSnap)
@@ -1050,8 +1142,7 @@ namespace PS150.Analyzer
                     // Bezpečně zjišťujeme stav z naší C# proměnné (žádné WPF UI!)
                     bool wasSnapCapture = _isMeasuringSnap;
 
-                    ProcessFFT(_sampleBuffer, _maxPeak, wasSnapCapture);
-                    _maxPeak = 0;
+                    ProcessFFT(_sampleBuffer, wasSnapCapture);
 
                     // krok29: žádné zamrzávání - jen vrátíme tlačítko SNAP do
                     // klidového stavu, jakmile je snímek, na který čekalo, hotový.
@@ -1064,13 +1155,38 @@ namespace PS150.Analyzer
             }
         }
 
+        // krok37: samostatná, rychlá aktualizace VU metru (viz komentář u
+        // OnAudioDataAvailable) - oddělená od vykreslení grafu/rozboru, které
+        // zůstává vázané na dokončení celého FFT okna v ProcessFFT.
+        private void UpdateVuMeter(float peak)
+        {
+            double peakDb = 20 * Math.Log10(Math.Max(peak, 1e-4));
+            double vuPercent = Math.Min(100, Math.Max(0, (peakDb + 60) * (100.0 / 60.0)));
+
+            Dispatcher.Invoke(() =>
+            {
+                VuMeter.Value = vuPercent;
+                TxtVuDb.Text = peakDb.ToString("F1", CultureInfo.InvariantCulture) + " dB";
+
+                if (peakDb >= -1.0)
+                    VuMeter.Foreground = new SolidColorBrush(MediaColor.FromRgb(231, 76, 60));
+                else if (peakDb >= -6.0)
+                    VuMeter.Foreground = new SolidColorBrush(MediaColor.FromRgb(241, 196, 15));
+                else
+                    VuMeter.Foreground = new SolidColorBrush(MediaColor.FromRgb(46, 204, 113));
+            });
+        }
+
 
 
         // krok29: "isSnapCapture" = tenhle snímek vznikl kvůli stisku SNAP -
         // graf a rozbor se teď kreslí VŽDY (viz Dispatcher.Invoke níž), tenhle
         // příznak putuje dál jen do ApplyMagicAnalysis, aby věděla, jestli smí
         // zapsat aktuální krok do sekvence.
-        private void ProcessFFT(float[] samples, float peak, bool isSnapCapture)
+        // krok37: "peak" parametr zmizel - VU metr teď žije ve vlastní,
+        // rychlejší smyčce (viz UpdateVuMeter/OnAudioDataAvailable), nezávisle
+        // na tom, jak velké/pomalé je zrovna zvolené FFT okno.
+        private void ProcessFFT(float[] samples, bool isSnapCapture)
         {
             int n = samples.Length;
             double[] window = MathNet.Numerics.Window.Hann(n);
@@ -1099,22 +1215,8 @@ namespace PS150.Analyzer
                 magnitudesDb[i] = 20 * Math.Log10(Math.Max(mag, 1e-4));
             }
 
-            double peakDb = 20 * Math.Log10(Math.Max(peak, 1e-4));
-            double vuPercent = Math.Min(100, Math.Max(0, (peakDb + 60) * (100.0 / 60.0)));
-
             Dispatcher.Invoke(() =>
             {
-                // 1. VU METR SE AKTUALIZUJE VŽDY
-                VuMeter.Value = vuPercent;
-                TxtVuDb.Text = peakDb.ToString("F1", CultureInfo.InvariantCulture) + " dB";
-
-                if (peakDb >= -1.0)
-                    VuMeter.Foreground = new SolidColorBrush(MediaColor.FromRgb(231, 76, 60));
-                else if (peakDb >= -6.0)
-                    VuMeter.Foreground = new SolidColorBrush(MediaColor.FromRgb(241, 196, 15));
-                else
-                    VuMeter.Foreground = new SolidColorBrush(MediaColor.FromRgb(46, 204, 113));
-
                 // krok29: graf a rozbor se kreslí VŽDY, pořád živě - žádné
                 // zamrzávání, žádné tlačítko "Živě" (viz zrušené _isFrozen).
                 WpfPlot1.Plot.Clear();
