@@ -217,6 +217,7 @@ namespace PS150.Core.ToneEngine
             {
                 _001_Bombard16.Preset,
                 _002_ViolnBas16.Preset,
+                _007_HVTrumpet8.Preset,
                 _085_Aeolus.Preset,
                 _108_VoxCelesta.Preset,
                 _200_Piano_Petrof.Preset,
