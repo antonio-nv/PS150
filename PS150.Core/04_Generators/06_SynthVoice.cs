@@ -44,6 +44,81 @@ namespace PS150.Core.Generators
             return phase;
         }
 
+        // krok141: stav pro šumové tvary modulátoru - vytvoří se líně (jen když
+        // preset opravdu použije WhiteNoise/PinkNoise), takže periodické tvary
+        // (drtivá většina presetů) nemají žádnou dodatečnou zátěž ani paměť navíc.
+        private NoiseGenerator? _modWhiteNoiseGen;
+        private PinkNoiseGenerator? _modPinkNoiseGen;
+        private double _modNoiseSmoothState;
+
+        /// <summary>
+        /// krok140/141: tvar LFO modulátoru pro AM/FM (vibrato/tremolo) podle
+        /// VoicePreset.ModWaveform - společné pro OrganVoice i BellVoice, ať se to
+        /// nepíše dvakrát. phase je 0.0-1.0 (jedna perioda, stejná konvence jako
+        /// AdvancePhase výš), vrací hodnotu -1.0 až +1.0 (dřív to bylo vždycky
+        /// Math.Sin(phase*2*PI) natvrdo). Sawtooth a Square mají jeden skok na
+        /// periodu (resp. dva u Square) - to je normální vlastnost těchhle tvarů,
+        /// ne chyba. Triangle je TrapezoidClipped s nulovou plochou částí (stejná
+        /// fáze 0 = -1 u obou, jen jiná délka náběhu), žádný klik při přepnutí.
+        ///
+        /// U WhiteNoise/PinkNoise se phase nepoužije (šum žádnou fázi nemá) -
+        /// místo toho se surový šum prožene jednopólovým vyhlazovacím filtrem,
+        /// jehož mezní kmitočet je speedHz (= stejné ModSpeedHz, které u
+        /// periodických tvarů určuje kmitočet LFO). Žádný nový parametr navíc.
+        /// </summary>
+        protected double ModulatorValue(double phase, double speedHz, ModWaveform waveform)
+        {
+            switch (waveform)
+            {
+                case ModWaveform.Triangle:
+                    // 0-0.5: úsečka -1..+1, 0.5-1: úsečka +1..-1.
+                    return phase < 0.5
+                        ? -1.0 + 4.0 * phase
+                        : 3.0 - 4.0 * phase;
+
+                case ModWaveform.TrapezoidClipped:
+                    // Po čtvrtperiodách: úsečka -1..+1, konstanta +1, úsečka +1..-1, konstanta -1.
+                    if (phase < 0.25) return -1.0 + 8.0 * phase;
+                    if (phase < 0.5) return 1.0;
+                    if (phase < 0.75) return 1.0 - 8.0 * (phase - 0.5);
+                    return -1.0;
+
+                case ModWaveform.Sawtooth:
+                    return 2.0 * phase - 1.0;
+
+                case ModWaveform.Square:
+                    return phase < 0.5 ? -1.0 : 1.0;
+
+                case ModWaveform.WhiteNoise:
+                {
+                    _modWhiteNoiseGen ??= new NoiseGenerator();
+                    double raw = _modWhiteNoiseGen.NextSample((int)SampleRate);
+                    return SmoothNoise(raw, speedHz);
+                }
+
+                case ModWaveform.PinkNoise:
+                {
+                    _modPinkNoiseGen ??= new PinkNoiseGenerator();
+                    double raw = _modPinkNoiseGen.NextSample();
+                    return SmoothNoise(raw, speedHz);
+                }
+
+                default: // ModWaveform.Sine
+                    return Math.Sin(phase * 2.0 * Math.PI);
+            }
+        }
+
+        // krok141: jednopólový IIR dolní propust bez umělého dolního omezení
+        // mezní frekvence (na rozdíl od Filters.LowPassFilter, který má floor
+        // 20 Hz kvůli zvukovému pásmu - tady naopak chceme klidně desetiny Hz,
+        // ModSpeedHz u modulátoru bývá jednotky Hz nebo míň).
+        private double SmoothNoise(double rawValue, double cutoffHz)
+        {
+            double alpha = 1.0 - Math.Exp(-2.0 * Math.PI * Math.Max(cutoffHz, 0.01) / SampleRate);
+            _modNoiseSmoothState += alpha * (rawValue - _modNoiseSmoothState);
+            return _modNoiseSmoothState;
+        }
+
         /// <summary>
         /// Jednotné generování vzorku pro libovolný nástroj - jeden mono vzorek.
         /// ZMĚNA: dřív tři pásma (BandSample), teď jediný signál; dělení na

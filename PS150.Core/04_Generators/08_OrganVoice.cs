@@ -21,6 +21,7 @@ namespace PS150.Core.Generators
         private readonly ModulationType _modType;
         private readonly double _modSpeedHz;
         private readonly double _modDepth;
+        private readonly ModWaveform _modWaveform; // krok140
         private double _modPhase = 0.0;
 
         // Statický chór (viz komentář u CalculateWaveform).
@@ -64,6 +65,7 @@ namespace PS150.Core.Generators
             _modType = preset.ModType;
             _modSpeedHz = preset.ModSpeedHz;
             _modDepth = preset.ModDepth;
+            _modWaveform = preset.ModWaveform; // krok140
 
             _chorusDetuneRatio = Math.Pow(2.0, preset.ChorusDetuneCents / 1200.0);
             _chorusEnabled = preset.ChorusDetuneCents != 0.0 || preset.PartialDetuneCentsB != null;
@@ -166,7 +168,7 @@ namespace PS150.Core.Generators
             if (_modType != ModulationType.None && _modSpeedHz > 0.0)
             {
                 double modPhase = AdvancePhase(ref _modPhase, 1.0, _modSpeedHz);
-                double modulator = Math.Sin(modPhase * 2.0 * Math.PI);
+                double modulator = ModulatorValue(modPhase, _modSpeedHz, _modWaveform); // krok140/141
 
                 if (_modType == ModulationType.FM)
                 {

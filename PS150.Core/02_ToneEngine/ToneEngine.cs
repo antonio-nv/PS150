@@ -171,6 +171,16 @@ namespace PS150.Core.ToneEngine
         // Exponent kompenzace podle počtu znějících hlasů (viz GenerateNextSample).
         private const double PolyphonyCompensationExponent = 0.5;
 
+        // krok139: DOČASNĚ vypnutá dynamika živého hraní (na přání uživatele) -
+        // teď znějí živé klávesy stejně "rovně" jako .mid soubor (obojí dostane
+        // velocity=1.0, bez ohledu na skutečný úhoz/MIDI vstup). Zásah je jen na
+        // jednom místě (začátek NoteOn níž) - VelocityGain, CreateVoice i dynamika
+        // podle velocity v PianoVoice/CembaloVoice/ElectricPianoVoice a výběr
+        // vrstvy u Sf2 vzorků zůstávají beze změny, jen teď vždycky dostanou 1.0
+        // místo skutečné hodnoty. Chceš-li dynamiku zase zapnout (třeba až se
+        // bude hodit MIDI dynamika z klávesnice), stačí přepnout na true.
+        private const bool DynamikaZapnuta = false;
+
         public bool ClipDetected { get; private set; }
 
         /// <summary>NOVÉ: MIDI kanál bicích (kanál 10 = index 9).</summary>
@@ -560,6 +570,10 @@ namespace PS150.Core.ToneEngine
         {
             lock (_lock)
             {
+                // krok139: viz komentář u DynamikaZapnuta výš - dočasně nahradí
+                // skutečnou dynamiku (živou i ze souboru) pevnou hodnotou 1.0.
+                if (!DynamikaZapnuta) velocity = 1.0;
+
                 bool drumChannel = channel == DrumChannel;
 
                 IEnumerable<RegisterId> registers;

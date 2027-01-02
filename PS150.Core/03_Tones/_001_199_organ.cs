@@ -1,6 +1,12 @@
 ﻿using PS150.Core.Generators;
+using System.Drawing;
 
 namespace PS150.Core.Tones
+//    Na výběr je ModWaveform.Sine(výchozí, beze změny chování), .Triangle, .TrapezoidClipped, .Sawtooth, .Square.
+//    Pokud ten řádek u některého presetu vynecháš, zůstane to Sine jako dosud — nic se nerozbije.
+
+
+
 {
     public static class _001_Bombard16     {
         public static VoicePreset Preset => new VoicePreset
@@ -9,14 +15,17 @@ namespace PS150.Core.Tones
             Name = "Bombard16Preset",
             Number = 01,
             PartialRatios = new[] { 1.0, 2.0, 3.0, 4.0, 5.0 },
-            PartialAmplitudes = new[] { 1.0, 0.75, 0.60, 0.40, 0.25 },
+            PartialAmplitudes = new[] { 1.0, 0, 0, 0, 0 },
             ChiffFilterFreqHz = 800.0,
             ChiffFilterQ = 1.2,
-            ModType = ModulationType.AM,
-            ModSpeedHz = 5.5,
+            ModType = ModulationType.FM,
+            ModWaveform = ModWaveform.WhiteNoise,
+            ModSpeedHz = 1500.5,
             ModDepth = 0.08
         };
     }
+
+
 
     public static class _002_ViolnBas16 { 
             public static VoicePreset Preset => new VoicePreset

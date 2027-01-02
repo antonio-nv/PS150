@@ -144,6 +144,16 @@
         public double ModSpeedHz { get; set; } = 5.5;
         public double ModDepth { get; set; } = 0.08;
 
+        // krok140: tvar LFO modulátoru (viz SynthVoice.ModulatorValue) - dřív byl
+        // natvrdo jen sinus, teď na výběr i harmonicky bohatší tvary. Žádný nový
+        // parametr navíc - ModSpeedHz/ModDepth platí beze změny pro všechny tvary.
+        // U AM se tím "zadarmo" přidají další postranní pásma podle harmonické
+        // řady zvoleného tvaru (čím bohatší tvar, tím bohatší pásma - viz Sawtooth/
+        // Square); u FM to zbohatne ještě víc, ale nepředvídatelněji (FM je
+        // nelineární i s čistým sinusem, s bohatším tvarem modulátoru se to jen
+        // ještě namíchá).
+        public ModWaveform ModWaveform { get; set; } = ModWaveform.Sine;
+
         // Statický chór (rozladění druhé kopie celé alikvotní řady, v CENTECH) -
         // viz OrganVoice.cs. 0 = vypnuto (jeden hlas, jako doteď). Tohle je ta
         // "STATICKÁ" varianta chóru (dvě pevné, nekmitající frekvence blízko
@@ -263,6 +273,30 @@
         None,
         AM, // Amplitudová modulace (Tremolo)
         FM  // Frekvenční modulace (Vibrato)
+    }
+
+    /// <summary>
+    /// krok140: tvar LFO modulátoru pro AM/FM - viz SynthVoice.ModulatorValue pro
+    /// přesné vzorce. Triangle a TrapezoidClipped mají jen liché harmonické,
+    /// Sawtooth všechny, Square jen liché (ale na rozdíl od trojúhelníku/lichoběžníku
+    /// pomaleji klesající, 1/k misto 1/k²).
+    /// </summary>
+    public enum ModWaveform
+    {
+        Sine,
+        Triangle,
+        TrapezoidClipped, // "ořezaný trojúhelník" - čtvrtperiody: rampa/plocha/rampa/plocha
+        Sawtooth,
+        Square,
+
+        // krok141: u těchhle dvou ModSpeedHz neznamená kmitočet LFO (šum žádný
+        // nemá), ale mezní kmitočet jednopólového vyhlazovacího filtru, kterým
+        // se surový šum prohání - tím se z něj stane pomalu bloumající náhodný
+        // "vibrátor/tremolo", ne ostrý širokopásmový šum. Čím větší ModSpeedHz,
+        // tím rychlejší/ostřejší kolísání (až po surový nevyhlazený šum při
+        // vysokých hodnotách). ModDepth funguje beze změny.
+        WhiteNoise, // rovnoměrné spektrum
+        PinkNoise   // -3dB/oktávu, viz PinkNoiseGenerator
     }
 
     // krok23: jeden uzel ve VoicePreset.AmplitudeEnvelope - viz komentář tam.

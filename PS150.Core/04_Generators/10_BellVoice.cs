@@ -69,6 +69,7 @@ namespace PS150.Core.Generators
         private readonly double _modSpeedHz;
         private readonly double _modDepth;
         private readonly bool _modEnabled;
+        private readonly ModWaveform _modWaveform = ModWaveform.Sine; // krok140
 
         public BellVoice(double sampleRate) : base(sampleRate)
         {
@@ -119,6 +120,7 @@ namespace PS150.Core.Generators
                 _modEnabled = true;
                 _modSpeedHz = preset.ModSpeedHz;
                 _modDepth = preset.ModDepth;
+                _modWaveform = preset.ModWaveform; // krok140
             }
         }
 
@@ -159,7 +161,7 @@ namespace PS150.Core.Generators
             if (_modEnabled)
             {
                 double modPhase = AdvancePhase(ref _modPhase, 1.0, _modSpeedHz);
-                double modulator = Math.Sin(modPhase * 2.0 * Math.PI);
+                double modulator = ModulatorValue(modPhase, _modSpeedHz, _modWaveform); // krok140/141
                 effectiveFrequency = frequency * (1.0 + modulator * _modDepth);
             }
 
